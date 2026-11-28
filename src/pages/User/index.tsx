@@ -2,11 +2,15 @@
  * 用户管理(列表页)—— 范式对齐「药品库存 / 字典管理 / 角色管理」:
  * PageFill 骨架 + 白卡 + FillTable(ProTable request 模式) + App.useApp message
  * 契约:v3 终版 + 批量操作四接口(2026-11-18 后端已落地)
- * ★2026-11-19 工具条/交互定版(⑩~⑲ 沿用:多选/两段式布局/防自锁/清选中/部分成功结果/
- *   单击行勾选双击编辑/⑲ 表体定高测量契约)
- * ★★遗留#2 已落地(本轮):「岗位」「职称/级别」两列字典翻译——
- *   batchTranslate 一次拉全量建 {value:label}(平台级字典与机构无关,挂载一次即可),
- *   列渲染同步匹配;未命中的历史自由文本原样回显;严禁列 formatter 逐行调 /translate(坑#9)
+ * ★2026-11-27 分页终版迁移(参照字典管理页已验证模式,三页统一):
+ * ① pagination={false} 拔掉 ProTable 内部分页状态机(切条数无效的根治)——
+ *   页码唯一来源 = 自管 ref(request 不读 params);通栏 Pagination 条钉在白卡底边
+ * ② 通栏分页条:总数居左 + 条数选择(10/20/50) + 跳页(对齐分页设计稿)
+ * ③ 末页删空自动回退(一次性重查,无循环)
+ * ④ TABLE_CHROME=52(分页外移后仅剩表头≈47+缓冲);FillTable reservedHeight=52 对齐,
+ *   内部 scroll.y(max-height) 与 less min-height=--ubody-h 精确相等
+ * 保留:⑩~⑲ 全部既有契约/岗位职称字典翻译/防自锁/部分成功结果弹窗/
+ * 单击行勾选双击编辑/⑲ 表体定高测量契约(less min-height=--ubody-h)
  */
 import {
   ApartmentOutlined,
@@ -22,7 +26,17 @@ import {
 } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import { useModel } from '@umijs/max';
-import { App, Button, Empty, Input, Modal, Select, Space, Tag } from 'antd';
+import {
+  App,
+  Button,
+  Empty,
+  Input,
+  Modal,
+  Pagination,
+  Select,
+  Space,
+  Tag,
+} from 'antd';
 import type { CSSProperties, Key, MouseEvent as ReactMouseEvent } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
@@ -55,8 +69,8 @@ import UserFormModal from './UserFormModal';
 import UserRoleAssignModal from './UserRoleAssignModal';
 import './index.less';
 
-/** 表头+分页+边距扣减常数(微调口诀:分页被裁 → 调大;下方见缝 → 调小) */
-const TABLE_CHROME = 96;
+/** 表头扣减常数(分页外移后仅剩表头≈47+缓冲;微调口诀:表底被裁→调大;表底与分页条见缝→调小) */
+const TABLE_CHROME = 52;
 
 /** Select 选项反查 label(处方类别列复用,本地常量不走字典) */
 function findLabel(
@@ -75,7 +89,6 @@ export default function UserManage() {
   const isSelf = (r: UserVO) =>
     (self?.id != null && Number(r.id) === Number(self.id)) ||
     (!!self?.account && r.account === self.account);
-
   const [copySource, setCopySource] = useState<UserVO | null>(null);
 
   // ===== ★遗留#2 字典翻译(post/level 存字典 code;batchTranslate 一次拉全量本地匹配)=====
@@ -98,6 +111,23 @@ export default function UserManage() {
   const miIdRef = useRef<number | null>(miId);
   miIdRef.current = miId;
   const actionRef = useRef<ActionType | undefined>(undefined);
+
+  // ===== ★自管分页(参照字典管理页已验证模式;ProTable 内部分页已停用)=====
+  // ref = request 闭包唯一页码来源;state = 通栏分页条显示值;切条数回第 1 页
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(20);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(20);
+  const [dataTotal, setDataTotal] = useState(0);
+  /** 分页唯一驱动入口:改 ref → 同步 state → reload */
+  const gotoPage = (p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  };
 
   // ===== ★⑲ 表体定高测量契约 =====
   const [tableBodyHeight, setTableBodyHeight] = useState(360);
@@ -134,13 +164,17 @@ export default function UserManage() {
   const filterRef = useRef<{ keyword?: string; status?: string }>({});
   const doSearch = () => {
     filterRef.current = { keyword: keyword.trim() || undefined, status };
-    actionRef.current?.reloadAndRest?.();
+    pageRef.current = 1; // 筛选后页码重置(原 reloadAndRest 职责由 ref 归位承担)
+    setDataPage(1);
+    actionRef.current?.reload();
   };
   const doReset = () => {
     setKeyword('');
     setStatus(undefined);
     filterRef.current = {};
-    actionRef.current?.reloadAndRest?.();
+    pageRef.current = 1;
+    setDataPage(1);
+    actionRef.current?.reload();
   };
 
   // ===== 行选择(★⑬ 任何 request 清空;★⑱ 单击行切换) =====
@@ -190,7 +224,12 @@ export default function UserManage() {
     setStatus(undefined);
     filterRef.current = {};
     clearSelection();
-    actionRef.current?.reloadAndRest?.();
+    pageRef.current = 1;
+    pageSizeRef.current = 20;
+    setDataPage(1);
+    setDataPageSize(20);
+    setDataTotal(0);
+    actionRef.current?.reload();
   }, [miId]);
 
   // ===== 弹窗状态 =====
@@ -207,7 +246,6 @@ export default function UserManage() {
     title: string;
     res: BatchOpResult;
   } | null>(null);
-
   /** ★⑫ 防自锁:批量资格集剔除当前登录人 */
   const operableRows = useMemo(
     () => selectedRows.filter((r) => !isSelf(r)),
@@ -238,7 +276,7 @@ export default function UserManage() {
         try {
           const res = await resetUserPassword(r.id);
           message.success(res?.message || '重置完成,默认密码为 123456');
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码
         } catch (e) {
           message.error((e as Error).message);
           throw e;
@@ -265,7 +303,7 @@ export default function UserManage() {
             status: lock ? 2 : 1,
           });
           clearSelection();
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码
           setBatchResult({
             title: lock ? '批量锁定结果' : '批量解锁结果',
             res,
@@ -277,6 +315,7 @@ export default function UserManage() {
       },
     });
   };
+
   const batchRemove = () => {
     if (operableRows.length === 0) return;
     const ids = operableRows.map((r) => Number(r.id));
@@ -290,7 +329,7 @@ export default function UserManage() {
         try {
           const res = await batchDeleteUsers({ userIds: ids });
           clearSelection();
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码(末页删空由 request 回退兜底)
           setBatchResult({ title: '批量删除结果', res });
         } catch (e) {
           message.error((e as Error).message);
@@ -299,6 +338,7 @@ export default function UserManage() {
       },
     });
   };
+
   const openAssign = (kind: 'role' | 'dept') => {
     if (selectedRows.length === 1) {
       const row = selectedRows[0];
@@ -559,8 +599,9 @@ export default function UserManage() {
             options={false}
             cardBordered={false}
             tableLayout="fixed"
-            scroll={{ x: 1200, y: tableBodyHeight }}
-            pagination={{ pageSize: 20, showSizeChanger: false }}
+            reservedHeight={52} // ★分页外移后内部仅需预留表头;与 TABLE_CHROME 对齐
+            scroll={{ x: 1200 }} // y 由 FillTable 按 boxH-reservedHeight 覆写(源码确认)
+            pagination={false} // ★内置分页停用,分页由底部通栏条承担(自管 ref 驱动)
             locale={{
               emptyText: (
                 <Empty
@@ -581,29 +622,68 @@ export default function UserManage() {
                 </Empty>
               ),
             }}
-            request={async (params: {
-              current?: number;
-              pageSize?: number;
-            }) => {
+            request={async () => {
               // ★⑬ 任何重查清空选中,防跨页累积误操作
               clearSelection();
               const cur = miIdRef.current;
               if (cur == null) {
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
               try {
+                // 页码唯一来源 = 自管 ref(不读 params——ProTable 内部分页已停用)
                 const res = await pageUser({
-                  page: params.current ?? 1,
-                  size: params.pageSize ?? 20,
+                  page: pageRef.current,
+                  size: pageSizeRef.current,
                   miId: cur,
                   ...filterRef.current,
                 });
-                return { data: res.records, total: res.total, success: true };
+                const total = res.total ?? 0;
+                setDataTotal(total);
+                // 末页删空回退:一次性重查(无循环)
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (res.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                return { data: res.records ?? [], total, success: true };
               } catch (e) {
                 message.error((e as Error).message);
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
             }}
+          />
+        </div>
+
+        {/* 通栏分页条:总数居左 + 条数选择 + 跳页;钉在白卡底边(字典页同款) */}
+        <div
+          style={{
+            flexShrink: 0,
+            marginTop: 8,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ color: 'rgba(0,0,0,0.45)' }}>共 {dataTotal} 条</span>
+          <Pagination
+            size="small"
+            current={dataPage}
+            pageSize={dataPageSize}
+            total={dataTotal}
+            showSizeChanger
+            showQuickJumper
+            pageSizeOptions={[10, 20, 50]}
+            onChange={gotoPage}
           />
         </div>
       </div>
@@ -630,7 +710,7 @@ export default function UserManage() {
         onClose={() => setFormOpen(false)}
         onSaved={() => {
           setFormOpen(false);
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码
         }}
       />
       <UserRoleAssignModal
@@ -659,5 +739,8 @@ export default function UserManage() {
     </PageFill>
   );
 }
+
 // ★FillTable 透传检查(均在 src/components/FillTable/index.tsx):
-// ① rowSelection;② tableAlertRender/tableAlertOptionRender;③ onRow;④ scroll 原样透传
+// ① rowSelection;② tableAlertRender/tableAlertOptionRender;③ onRow;④ scroll.y 会被
+//   覆写为 boxH-reservedHeight(源码确认)——页面传 y 无效,已移除;
+// ⑤ pagination/reservedHeight 均经 ...tableProps 原样透传

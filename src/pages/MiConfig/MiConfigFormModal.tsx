@@ -109,7 +109,7 @@ export default function MiConfigFormModal({
       onOk={submit}
       confirmLoading={saving}
       onCancel={onClose}
-      destroyOnClose
+      destroyOnHidden
       width={640}
       centered
     >

@@ -1,16 +1,14 @@
 /**
  * 药品字典(列表页)—— 用户管理范式
- * ★本轮调整(2026-11-26):
- * ①满屏修复:补 .drug-table-fill 类名 + index.less 表体定高规则——
- *   antd scroll.y 只是 max-height(行少塌陷),定高靠 less 把 body height 锁成 var(--ubody-h);
- *   JS 侧 ResizeObserver 测量契约与用户管理完全同构
- * ②批量启停:工具条停用/启用按钮升级为批量(选中均为"在用"→停用可用;均为"停用"→启用可用;
- *   混合状态双禁用,对齐用户管理 canLock/canUnlock 口径);接口 batchSetDrugUseStatus
- *   部分成功模式(成功/失败计数+failList),后端未实现前调用报错属预期
- * ③字典编码按 mdm_dict_type.csv 定版(见 dictCodes.ts):单位列 G10/G21 存量 value
- *   翻译后显示名称;剂型接 PT0.2.11
+ * ★本轮调整(2026-11-27):
+ * ①分页终版迁移(参照字典管理页已验证模式,三页统一):pagination={false} 拔掉 ProTable
+ *   内部分页状态机;页码唯一来源 = 自管 ref(request 不读 params);通栏分页条钉白卡底边
+ *   (总数居左+条数选择 10/20/50+跳页);末页删空自动回退;TABLE_CHROME=52/reservedHeight=52
+ * ②药品编码复制按钮(补齐此前拍板需求):自定义 render 会使 ProTable copyable:true 失效
+ *   (管线只作用于默认渲染),改用 Typography.Text 自带 copyable(点击写剪贴板+已复制反馈)
+ * ③列宽百分比化(补齐此前拍板需求):合计 97% 预留勾选列份额;scroll.x=990 为窄屏下限
  * 红线不变:作废=软删;停用=选药下拉不再出现——确认文案沿用原文;机构数据域/⑬清选中/
- * ⑱单击勾选双击编辑/⑯像素列宽/⑰20行每页/⑲表体定高
+ * ⑱单击勾选双击编辑/⑲表体定高测量契约(less min-height=--ubody-h);批量启停部分成功模式
  */
 import {
   CheckCircleOutlined,
@@ -20,7 +18,17 @@ import {
   StopOutlined,
 } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { App, Button, Empty, Input, Modal, Select, Tag } from 'antd';
+import {
+  App,
+  Button,
+  Empty,
+  Input,
+  Modal,
+  Pagination,
+  Select,
+  Tag,
+  Typography,
+} from 'antd';
 import type { CSSProperties, Key, MouseEvent as ReactMouseEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
@@ -35,10 +43,10 @@ import {
 import { useOrgId } from '@/utils/orgContext';
 import { DRUG_DICT } from './dictCodes';
 import SaveForm from './SaveForm';
-import './index.less'; // ★①满屏修复:表体定高规则(.drug-table-fill .ant-table-body height)
+import './index.less';
 
-/** 表头+分页+边距扣减常数(⑲ 微调口诀:分页被裁→调大;下方见缝→调小) */
-const TABLE_CHROME = 96;
+/** 表头扣减常数(分页外移后仅剩表头≈47+缓冲;微调口诀:表底被裁→调大;表底与分页条见缝→调小) */
+const TABLE_CHROME = 52;
 
 export default function DrugInfosPage() {
   const { message } = App.useApp();
@@ -49,6 +57,22 @@ export default function DrugInfosPage() {
   const miIdRef = useRef<number | null>(miId);
   miIdRef.current = miId;
   const actionRef = useRef<ActionType | undefined>(undefined);
+
+  // ===== ★自管分页(参照字典管理页已验证模式;ProTable 内部分页已停用)=====
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(20);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(20);
+  const [dataTotal, setDataTotal] = useState(0);
+  /** 分页唯一驱动入口:改 ref → 同步 state → reload */
+  const gotoPage = (p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  };
 
   // ===== ★字典翻译(剂型/单位存字典 code;batchTranslate 一次拉全量本地匹配,坑#9)=====
   const { batchTranslate } = useDict();
@@ -64,7 +88,7 @@ export default function DrugInfosPage() {
       .catch(() => {});
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ===== ⑲表体定高测量契约(与用户管理同构;高度喂给 --ubody-h + scroll.y)=====
+  // ===== ⑲表体定高测量契约(与用户管理同构;高度喂给 --ubody-h)=====
   const [tableBodyHeight, setTableBodyHeight] = useState(360);
   const tableFillRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -109,14 +133,18 @@ export default function DrugInfosPage() {
       // ⚠️ drugUseStatus 服务端过滤需列表接口支持【待确认】;不支持时删本行+状态 Select
       drugUseStatus: status,
     };
-    actionRef.current?.reloadAndRest?.();
+    pageRef.current = 1; // 筛选后页码重置
+    setDataPage(1);
+    actionRef.current?.reload();
   };
   const doReset = () => {
     setStdCode('');
     setKeyword('');
     setStatus(undefined);
     filterRef.current = {};
-    actionRef.current?.reloadAndRest?.();
+    pageRef.current = 1;
+    setDataPage(1);
+    actionRef.current?.reload();
   };
 
   // ===== 行选择(⑬任何 request 清空;⑱单击行切换/双击编辑)=====
@@ -167,7 +195,12 @@ export default function DrugInfosPage() {
     setStatus(undefined);
     filterRef.current = {};
     clearSelection();
-    actionRef.current?.reloadAndRest?.();
+    pageRef.current = 1;
+    pageSizeRef.current = 20;
+    setDataPage(1);
+    setDataPageSize(20);
+    setDataTotal(0);
+    actionRef.current?.reload();
   }, [miId]);
 
   // ===== 编辑弹窗(编辑-only)=====
@@ -190,7 +223,7 @@ export default function DrugInfosPage() {
           await voidDrug(row.id);
           message.success('已作废');
           clearSelection();
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码(末页删空由 request 回退兜底)
         } catch (e) {
           message.error((e as Error).message || '作废失败');
           throw e;
@@ -199,7 +232,7 @@ export default function DrugInfosPage() {
     });
   };
 
-  // ===== ★②批量启停(部分成功模式;门控对齐用户管理 canLock/canUnlock 全同状态口径)=====
+  // ===== 批量启停(部分成功模式;门控对齐用户管理 canLock/canUnlock 全同状态口径)=====
   const n = selectedRows.length;
   const canStop =
     n > 0 &&
@@ -242,7 +275,7 @@ export default function DrugInfosPage() {
             );
           }
           clearSelection();
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码
         } catch (e) {
           message.error((e as Error).message || '批量操作失败');
           throw e;
@@ -251,37 +284,48 @@ export default function DrugInfosPage() {
     });
   };
 
-  // ===== 列定义(⑯像素宽;剂型/单位已接字典翻译)=====
+  // ===== 列定义(★③百分比列宽合计 97%,预留勾选列份额;scroll.x=990 为窄屏下限)=====
   const columns: ProColumns<DrugInfosItem>[] = [
     {
       title: '药品编码',
       dataIndex: 'phamStdCode',
-      width: 170,
-      align: 'center',
-      copyable: true,
+      width: '16%',
+      align: 'left',
       ellipsis: true,
-      render: (_, r) => r.phamStdCode || '-',
+      // ★②复制按钮:自定义 render 会使 ProTable copyable:true 失效(管线只作用于默认渲染),
+      // 改用 Typography.Text 自带 copyable——点击图标写剪贴板,自带"已复制"反馈
+      render: (_, r) =>
+        r.phamStdCode ? (
+          <Typography.Text
+            copyable={{ text: r.phamStdCode, tooltips: ['复制编码', '已复制'] }}
+            ellipsis
+          >
+            {r.phamStdCode}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
     },
     {
       title: '药品名称',
       dataIndex: 'phamName',
-      width: 240,
-      align: 'center',
+      width: '24%',
+      align: 'left',
       ellipsis: true,
       render: (_, r) => r.phamName || '-',
     },
     {
       title: '规格',
       dataIndex: 'phamSpec',
-      width: 160,
-      align: 'center',
+      width: '15%',
+      align: 'left',
       ellipsis: true,
       render: (_, r) => r.phamSpec || '-',
     },
     {
       title: '剂型',
       dataIndex: 'dosageForm',
-      width: 120,
+      width: '12%',
       align: 'center',
       ellipsis: true,
       // ★字典翻译(PT0.2.11);历史自由文本/未命中 → 原样回显
@@ -293,7 +337,7 @@ export default function DrugInfosPage() {
     {
       title: '单位',
       dataIndex: 'phamUnit',
-      width: 100,
+      width: '10%',
       align: 'center',
       ellipsis: true,
       // ★字典翻译(PT0.2.23):存量 value G10/G21 → 名称
@@ -303,7 +347,7 @@ export default function DrugInfosPage() {
     {
       title: '价格',
       dataIndex: 'retailPrice',
-      width: 100,
+      width: '10%',
       align: 'center',
       render: (_, r) =>
         r.retailPrice != null && r.retailPrice !== '' ? r.retailPrice : '-',
@@ -311,7 +355,7 @@ export default function DrugInfosPage() {
     {
       title: '状态',
       dataIndex: 'drugUseStatus',
-      width: 100,
+      width: '10%',
       align: 'center',
       render: (_, r) => (
         <Tag color={String(r.drugUseStatus) === '1' ? 'green' : 'default'}>
@@ -373,7 +417,7 @@ export default function DrugInfosPage() {
           <Button onClick={doReset}>重置</Button>
         </div>
 
-        {/* 工具条:★②停用/启用升级为批量(选中 1 项走同接口亦可) */}
+        {/* 工具条(停用/启用为批量;选中 1 项走同接口) */}
         <div className="drug-toolbar">
           <span className="drug-toolbar__title">药品列表</span>
           <span className="drug-toolbar__divider" />
@@ -424,7 +468,7 @@ export default function DrugInfosPage() {
           )}
         </div>
 
-        {/* ⑲★①表格填充区:--ubody-h 由本处写入,index.less 锁 body 高度(满屏修复核心) */}
+        {/* ⑲表格填充区:--ubody-h 由本处写入,index.less 锁 body 高度(满屏核心) */}
         <div
           ref={tableFillRef}
           className="drug-table-fill"
@@ -443,8 +487,9 @@ export default function DrugInfosPage() {
             options={false}
             cardBordered={false}
             tableLayout="fixed"
-            scroll={{ x: 990, y: tableBodyHeight }}
-            pagination={{ pageSize: 20, showSizeChanger: false }}
+            reservedHeight={52} // ★分页外移后内部仅需预留表头;与 TABLE_CHROME 对齐
+            scroll={{ x: 990 }} // 百分比列宽的窄屏下限;y 由 FillTable 覆写(源码确认)
+            pagination={false} // ★内置分页停用,分页由底部通栏条承担(自管 ref 驱动)
             locale={{
               emptyText: (
                 <Empty
@@ -453,28 +498,67 @@ export default function DrugInfosPage() {
                 />
               ),
             }}
-            request={async (params: {
-              current?: number;
-              pageSize?: number;
-            }) => {
+            request={async () => {
               clearSelection(); // ⑬任何重查清空选中
               const cur = miIdRef.current;
               if (cur == null) {
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
               try {
+                // 页码唯一来源 = 自管 ref(不读 params——ProTable 内部分页已停用)
                 const res = await pageDrugInfos({
-                  page: params.current ?? 1,
-                  size: params.pageSize ?? 20,
+                  page: pageRef.current,
+                  size: pageSizeRef.current,
                   miId: cur,
                   ...filterRef.current,
                 });
-                return { data: res.records, total: res.total, success: true };
+                const total = res.total ?? 0;
+                setDataTotal(total);
+                // 末页删空回退:一次性重查(无循环)
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (res.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                return { data: res.records ?? [], total, success: true };
               } catch (e) {
                 message.error((e as Error).message || '加载失败');
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
             }}
+          />
+        </div>
+
+        {/* 通栏分页条:总数居左 + 条数选择 + 跳页;钉在白卡底边(字典页同款) */}
+        <div
+          style={{
+            flexShrink: 0,
+            marginTop: 8,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ color: 'rgba(0,0,0,0.45)' }}>共 {dataTotal} 条</span>
+          <Pagination
+            size="small"
+            current={dataPage}
+            pageSize={dataPageSize}
+            total={dataTotal}
+            showSizeChanger
+            showQuickJumper
+            pageSizeOptions={[10, 20, 50]}
+            onChange={gotoPage}
           />
         </div>
       </div>
@@ -486,7 +570,7 @@ export default function DrugInfosPage() {
         onClose={() => setFormOpen(false)}
         onSuccess={() => {
           setFormOpen(false);
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码
         }}
       />
     </PageFill>

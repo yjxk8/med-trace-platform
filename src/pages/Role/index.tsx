@@ -1,26 +1,25 @@
 /**
  * 角色管理（分页表 + 多条件筛选 + 已选条件 Tag + 状态启停）—— 契约：角色管理 v1.0
- * 当前态（M1~M3 全量闭环）：
- *  ① 「状态」列 + 筛选 + 已选条件 Tag（OPT-01 闭环）；
- *  ② 操作列口径调整：操作 ≤4 个平铺，超过 4 个才收进「更多」Dropdown——
- *    当前 4 个操作（编辑/分配菜单/停用|启用/删除）全部平铺，取消 Dropdown；
- *    二期新增 OPT-12「查看权限」（第 5 个）时，需将第 4 个起收进 Dropdown；
- *  ③ 启停：文案互斥，停用二次确认（影响在线用户），启用轻操作直接执行；
- *    图标互斥：停用↓灰 / 启用↑绿；
- *  ④ 删除确认文案含绑定校验承诺（OPT-02 闭环：4001 文案后端返回透传）；
- *  ⑤ 4101/4102 表单内联提示在 RoleFormModal（OPT-05 闭环）。
- * 状态口径：status=停用可恢复（列表照常展示，仅 Tag 区分）；delFlag=删除不可见，无需处理。
- * 【待产品确认】停用行操作策略：当前按方案 A 不限制（管理员可预配置菜单后再启用）。
- * 二期预留：OPT-07 属地筛选 / OPT-09 合规标识 / OPT-12 只读「查看权限」抽屉
+ * ★本轮：分页终版迁移（参照字典管理页已验证模式，三页统一）：
+ * ① pagination={false} 拔掉 ProTable 内部分页状态机——页码唯一来源 = 自管 ref
+ *   （request 不读 params）；通栏分页条钉白卡底边（总数居左+条数选择+跳页）
+ * ② 末页删空自动回退；TABLE_CHROME=52/reservedHeight=52（分页外移后仅剩表头）
+ * ③ 刷新点口径：查询/重置/条件 Tag 移除 → ref 归位第 1 页 + reload()；
+ *   操作成功/弹窗保存 → reload() 保持页码
+ * 保留：满屏契约（FillTable 根 absolute 钉满 + 表体 min-height=--ubody-h）/
+ * 两段式布局+工具条图标组/行交互（⑩⑬⑱）/多条件筛选+已选条件 Tag（单个可移除）/
+ * 批量启停（Promise.allSettled 部分成功；后端批量接口就绪后换一次调用）/
+ * 停用二次确认·启用直执/删除 4001 透传（OPT-02）/App.useApp().modal（无静态告警）
  */
 import {
   ApartmentOutlined,
-  ArrowDownOutlined,
-  ArrowUpOutlined,
+  CheckCircleOutlined,
   DeleteOutlined,
   EditOutlined,
   InfoCircleOutlined,
   PlusOutlined,
+  ReloadOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
@@ -28,13 +27,13 @@ import {
   Button,
   Empty,
   Input,
-  Modal,
+  Pagination,
   Select,
-  Space,
   Tag,
   Tooltip,
 } from 'antd';
-import { useMemo, useRef, useState } from 'react';
+import type { CSSProperties, Key, MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
 import {
@@ -60,6 +59,9 @@ import {
 } from './shared';
 import './index.less';
 
+/** 表头扣减常数(分页外移后仅剩表头≈47+缓冲;微调口诀:表底被裁→调大;表底与分页条见缝→调小) */
+const TABLE_CHROME = 52;
+
 /** 已选条件支持的筛选键 */
 type FilterKey =
   | 'name'
@@ -84,8 +86,24 @@ function findLabel(
 }
 
 export default function RoleManage() {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const actionRef = useRef<ActionType | undefined>(undefined);
+
+  // ===== ★自管分页（参照字典管理页已验证模式；ProTable 内部分页已停用）=====
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(20);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(20);
+  const [dataTotal, setDataTotal] = useState(0);
+  /** 分页唯一驱动入口：改 ref → 同步 state → reload */
+  const gotoPage = (p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  };
 
   // ===== 筛选态（state 控 UI，filterRef 供 request 读取）=====
   const [name, setName] = useState('');
@@ -96,10 +114,86 @@ export default function RoleManage() {
   const [roleStatus, setRoleStatus] = useState<number | undefined>(undefined);
   const filterRef = useRef<RoleQuery>({});
 
+  // ===== 弹窗状态 =====
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<RoleVO | null>(null);
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignRole, setAssignRole] = useState<RoleVO | null>(null);
+
+  const openCreate = () => {
+    setEditing(null);
+    setFormOpen(true);
+  };
+  const openEdit = (r: RoleVO) => {
+    setEditing(r);
+    setFormOpen(true);
+  };
+
+  // ===== 行选择（⑩ 多选；⑬ 任何 request 清空；⑱ 单击行切换/双击编辑）=====
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [selectedRows, setSelectedRows] = useState<RoleVO[]>([]);
+  const clearSelection = () => {
+    setSelectedKeys([]);
+    setSelectedRows([]);
+  };
+  const rowSelection = {
+    selectedRowKeys: selectedKeys,
+    columnWidth: 32,
+    onChange: (keys: readonly Key[], rows: readonly RoleVO[]) => {
+      setSelectedKeys(keys.map(String));
+      setSelectedRows([...rows]);
+    },
+  };
+  const toggleRow = (r: RoleVO) => {
+    const key = String(r.id);
+    setSelectedKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+    setSelectedRows((prev) =>
+      prev.some((x) => String(x.id) === key)
+        ? prev.filter((x) => String(x.id) !== key)
+        : [...prev, r],
+    );
+  };
+  const onRow = (r: RoleVO) => ({
+    onClick: (e: ReactMouseEvent<HTMLElement>) => {
+      const el = e.target as HTMLElement;
+      if (el.closest('.ant-table-selection-column')) return;
+      toggleRow(r);
+    },
+    onDoubleClick: () => {
+      openEdit(r);
+    },
+  });
+
+  // ===== ★⑲ 表体定高测量契约（与用户管理逐字同构）=====
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190;
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, []);
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
 
   /** 已选条件 Tag 数据源（随筛选态派生，单个可移除） */
   const activeFilters = useMemo<ActiveFilter[]>(() => {
@@ -140,9 +234,10 @@ export default function RoleManage() {
       roleScope,
       status: roleStatus,
     };
-    actionRef.current?.reloadAndRest?.(); // 筛选后页码重置为 1
+    pageRef.current = 1; // 筛选后页码重置
+    setDataPage(1);
+    actionRef.current?.reload();
   };
-
   const doReset = () => {
     setName('');
     setCode('');
@@ -151,9 +246,10 @@ export default function RoleManage() {
     setRoleScope(undefined);
     setRoleStatus(undefined);
     filterRef.current = {};
-    actionRef.current?.reloadAndRest?.(); // 重置后页码重置为 1
+    pageRef.current = 1;
+    setDataPage(1);
+    actionRef.current?.reload();
   };
-
   /** 已选条件 Tag 单个移除（同步 filterRef 并重置页码） */
   const removeFilter = (key: FilterKey) => {
     if (key === 'name') setName('');
@@ -165,59 +261,78 @@ export default function RoleManage() {
     const next = { ...filterRef.current };
     delete next[key];
     filterRef.current = next;
-    actionRef.current?.reloadAndRest?.(); // 移除条件后页码重置为 1
+    pageRef.current = 1;
+    setDataPage(1);
+    actionRef.current?.reload();
   };
 
-  const openCreate = () => {
-    setEditing(null);
-    setFormOpen(true);
-  };
+  // ===== 状态口径辅助（枚举一律 String 归一化，对齐 shared 红线）=====
+  const isDisabled = (r: RoleVO) =>
+    String(r.status ?? ROLE_STATUS.NORMAL) === String(ROLE_STATUS.DISABLED);
 
-  /**
-   * 启停（OPT-01 闭环）：文案互斥「停用/启用」；
-   * 停用影响在线用户 → 二次确认；启用轻操作 → 直接执行；成功 message 透传后端返回值。
-   * 失败统一 toast 后端 message；rejection 仅在确认框路径抛出（antd 捕获保持开启），
-   * 直调路径吞掉，防控制台 unhandled rejection。
-   */
-  const toggleStatus = (r: RoleVO) => {
-    const disabled =
-      String(r.status ?? ROLE_STATUS.NORMAL) === String(ROLE_STATUS.DISABLED);
-    const target: RoleStatus = disabled
-      ? ROLE_STATUS.NORMAL
-      : ROLE_STATUS.DISABLED;
-    const doToggle = async () => {
-      try {
-        const res = await changeRoleStatus(r.id, target);
-        message.success(
-          res?.message ?? (target === ROLE_STATUS.NORMAL ? '已启用' : '已停用'),
-        );
-        actionRef.current?.reload();
-      } catch (e) {
-        message.error((e as Error).message); // '状态值非法…' / '角色不存在，id=x' 透传
-        throw e; // 确认框路径保持开启；直调路径由 .catch 吞掉
+  // ===== 批量启停（门控对齐用户管理 canLock/canUnlock；单条接口循环+allSettled 部分成功）=====
+  const n = selectedRows.length;
+  const canDisable = n > 0 && selectedRows.every((r) => !isDisabled(r));
+  const canEnable = n > 0 && selectedRows.every(isDisabled);
+  const single = n === 1 ? selectedRows[0] : null;
+
+  const batchToggleStatus = (disable: boolean) => {
+    const rows = disable
+      ? selectedRows.filter((r) => !isDisabled(r))
+      : selectedRows.filter(isDisabled);
+    if (rows.length === 0) return;
+    const target: RoleStatus = disable
+      ? ROLE_STATUS.DISABLED
+      : ROLE_STATUS.NORMAL;
+    const run = async () => {
+      // 逐条提交（单条接口循环兜底）；后端批量接口就绪后替换为一次调用
+      const results = await Promise.allSettled(
+        rows.map((r) => changeRoleStatus(r.id, target)),
+      );
+      let ok = 0;
+      let firstErr = '';
+      for (const x of results) {
+        if (x.status === 'fulfilled') {
+          ok += 1;
+        } else if (!firstErr) {
+          firstErr = (x.reason as Error)?.message || '操作失败';
+        }
       }
+      if (ok < results.length) {
+        message.warning(
+          `成功 ${ok} 个，失败 ${results.length - ok} 个${firstErr ? `：${firstErr}` : ''}`,
+        );
+      } else {
+        message.success(disable ? '已批量停用' : '已批量启用');
+      }
+      clearSelection();
+      actionRef.current?.reload(); // 保持页码（末页删空由 request 回退兜底）
     };
-    if (disabled) {
-      // 启用直接执行——错误已 toast，吞 rejection 防控制台 unhandled 告警
-      doToggle().catch(() => undefined);
-    } else {
-      Modal.confirm({
-        title: `确认停用角色「${r.name}」？`,
+    if (disable) {
+      // 停用影响在线用户 → 二次确认（沿用原文案语义）
+      modal.confirm({
+        title:
+          rows.length === 1
+            ? `确认停用角色「${rows[0]?.name}」？`
+            : `确认停用 ${rows.length} 个角色？`,
         content:
-          '停用后该角色下用户将立即失去对应菜单的访问权限（可随时重新启用）。',
+          '停用后这些角色下用户将立即失去对应菜单的访问权限（可随时重新启用）。',
         okText: '停用',
         okButtonProps: { danger: true },
-        onOk: doToggle,
+        onOk: run,
       });
+    } else {
+      // 启用轻操作直接执行；allSettled 已吞单条 rejection，外层兜底防 unhandled
+      run().catch(() => undefined);
     }
   };
 
   /**
-   * 删除：danger 操作，确认框 onOk 自带 loading。
-   * OPT-02 闭环：已绑定角色删除被拒，4001 文案（含绑定数 N）由后端返回透传。
+   * 删除：danger，选中 1 项；确认文案含绑定校验承诺
+   * （OPT-02 闭环：已绑定角色删除被拒，4001 文案（含绑定数 N）由后端返回透传）
    */
   const removeRole = (r: RoleVO) => {
-    Modal.confirm({
+    modal.confirm({
       title: `删除角色「${r.name}」？`,
       content:
         '删除后角色不可恢复，已绑定用户的访问将同步失效（若角色已分配用户，删除将被拒绝并提示解绑）。',
@@ -227,7 +342,8 @@ export default function RoleManage() {
         try {
           const res = await deleteRole(r.id);
           message.success(res?.message || '删除成功');
-          actionRef.current?.reload();
+          clearSelection();
+          actionRef.current?.reload(); // 保持页码
         } catch (e) {
           message.error((e as Error).message);
           throw e; // 保持确认框开启（对齐工程约定）
@@ -236,9 +352,22 @@ export default function RoleManage() {
     });
   };
 
+  // ===== 列定义（像素宽；操作列已删除——动作收进工具条）=====
   const columns: ProColumns<RoleVO>[] = [
-    { title: '角色名称', dataIndex: 'name', width: 180, ellipsis: true },
-    { title: '角色编码', dataIndex: 'code', width: 200, ellipsis: true },
+    {
+      title: '角色名称',
+      dataIndex: 'name',
+      width: 180,
+      ellipsis: true,
+      render: (_, r) => r.name || '-',
+    },
+    {
+      title: '角色编码',
+      dataIndex: 'code',
+      width: 200,
+      ellipsis: true,
+      render: (_, r) => r.code || '-',
+    },
     {
       title: '角色类型',
       dataIndex: 'roleType',
@@ -262,18 +391,17 @@ export default function RoleManage() {
       render: (_, r) => renderRoleScope(r.roleScope),
     },
     {
-      // OPT-01：状态列（正常=绿 / 停用=灰；停用角色照常出现在列表，仅 Tag 区分）
       title: '状态',
       dataIndex: 'status',
       width: 80,
       align: 'center',
+      // 停用角色照常出现在列表，仅 Tag 区分
       render: (_, r) => renderRoleStatus(r.status),
     },
     {
       title: (
         <span className="role-sort-title">
           排序
-          {/* sort 列头提示「越小越靠前」 */}
           <Tooltip title="值越小越靠前">
             <InfoCircleOutlined style={{ color: '#bfbfbf', marginLeft: 2 }} />
           </Tooltip>
@@ -295,89 +423,8 @@ export default function RoleManage() {
       title: '创建时间',
       dataIndex: 'createTime',
       width: 160,
-      render: (_, r) => r.createTime || '-',
-    },
-    {
-      title: '操作',
-      valueType: 'option',
-      fixed: 'right',
-      width: 170,
       align: 'center',
-      // 调整：操作列口径——≤4 个平铺，>4 个才收进「更多」Dropdown；
-      // 当前 4 个操作全部平铺；二期新增 OPT-12「查看权限」（第 5 个）时需收 Dropdown
-      // ⚠️ 第一参是 dom，必须占位 _（历史坑）
-      render: (_, r) => {
-        const disabled =
-          String(r.status ?? ROLE_STATUS.NORMAL) ===
-          String(ROLE_STATUS.DISABLED);
-        return (
-          <Space size={0}>
-            {/* 1/4 编辑 */}
-            <Tooltip title="编辑">
-              <Button
-                type="text"
-                size="small"
-                style={{ padding: '0 4px' }}
-                icon={
-                  <EditOutlined style={{ color: '#8c8c8c', fontSize: 14 }} />
-                }
-                onClick={() => {
-                  setEditing(r);
-                  setFormOpen(true);
-                }}
-              />
-            </Tooltip>
-            {/* 2/4 分配菜单 */}
-            <Tooltip title="分配菜单">
-              <Button
-                type="text"
-                size="small"
-                style={{ padding: '0 4px' }}
-                icon={
-                  <ApartmentOutlined
-                    style={{ color: '#8c8c8c', fontSize: 14 }}
-                  />
-                }
-                onClick={() => {
-                  setAssignRole(r);
-                  setAssignOpen(true);
-                }}
-              />
-            </Tooltip>
-            {/* 3/4 停用|启用（图标互斥：停用↓灰 / 启用↑绿） */}
-            <Tooltip title={disabled ? '启用' : '停用'}>
-              <Button
-                type="text"
-                size="small"
-                style={{ padding: '0 4px' }}
-                icon={
-                  disabled ? (
-                    <ArrowUpOutlined
-                      style={{ color: '#52c41a', fontSize: 14 }}
-                    />
-                  ) : (
-                    <ArrowDownOutlined
-                      style={{ color: '#8c8c8c', fontSize: 14 }}
-                    />
-                  )
-                }
-                onClick={() => toggleStatus(r)}
-              />
-            </Tooltip>
-            {/* 4/4 删除（danger） */}
-            <Tooltip title="删除">
-              <Button
-                type="text"
-                size="small"
-                danger
-                style={{ padding: '0 4px' }}
-                icon={<DeleteOutlined style={{ fontSize: 14 }} />}
-                onClick={() => removeRole(r)}
-              />
-            </Tooltip>
-          </Space>
-        );
-      },
+      render: (_, r) => r.createTime || '-',
     },
   ];
 
@@ -386,7 +433,9 @@ export default function RoleManage() {
       <div
         style={{
           flex: 1,
-          minHeight: 0, // flex 链路生效前提（分页钉底布局）
+          minHeight: 0,
+          height: '100%',
+          overflow: 'hidden',
           background: '#fff',
           borderRadius: 8,
           padding: '12px 16px 8px',
@@ -394,7 +443,7 @@ export default function RoleManage() {
           flexDirection: 'column',
         }}
       >
-        {/* 筛选区：查询主按钮 / 重置次按钮 */}
+        {/* 筛选区（「新增角色」已移至工具条） */}
         <div
           style={{ display: 'flex', gap: 8, marginBottom: 8, flexShrink: 0 }}
         >
@@ -438,7 +487,6 @@ export default function RoleManage() {
             value={roleScope}
             onChange={(v) => setRoleScope(v)}
           />
-          {/* OPT-01：状态筛选 */}
           <Select
             allowClear
             style={{ width: 90 }}
@@ -451,17 +499,79 @@ export default function RoleManage() {
             查询
           </Button>
           <Button onClick={doReset}>重置</Button>
+        </div>
+
+        {/* 工具条（对齐用户管理 .user-toolbar 外观） */}
+        <div className="role-toolbar">
+          <span className="role-toolbar__title">角色列表</span>
           <Button
             type="primary"
             icon={<PlusOutlined />}
-            style={{ marginLeft: 'auto' }}
+            title="新增角色"
             onClick={openCreate}
-          >
-            新增角色
-          </Button>
+          />
+          <span className="role-toolbar__divider" />
+          <Button
+            type="text"
+            icon={<EditOutlined />}
+            title="编辑（选中 1 项，或双击行）"
+            disabled={single == null}
+            onClick={() => {
+              if (single) openEdit(single);
+            }}
+          />
+          <Button
+            type="text"
+            icon={<ApartmentOutlined />}
+            title="分配菜单（选中 1 项）"
+            disabled={single == null}
+            onClick={() => {
+              if (single) {
+                setAssignRole(single);
+                setAssignOpen(true);
+              }
+            }}
+          />
+          <span className="role-toolbar__divider" />
+          <Button
+            type="text"
+            icon={<StopOutlined />}
+            title="批量停用（选中均为“正常”时可用）"
+            disabled={!canDisable}
+            onClick={() => batchToggleStatus(true)}
+          />
+          <Button
+            type="text"
+            icon={<CheckCircleOutlined />}
+            title="批量启用（选中均为“停用”时可用）"
+            disabled={!canEnable}
+            onClick={() => batchToggleStatus(false)}
+          />
+          <span className="role-toolbar__divider" />
+          <Button
+            type="text"
+            danger
+            icon={<DeleteOutlined />}
+            title="删除（选中 1 项）"
+            disabled={single == null}
+            onClick={() => {
+              if (single) removeRole(single);
+            }}
+          />
+          <Button
+            type="text"
+            icon={<ReloadOutlined />}
+            title="刷新"
+            onClick={() => actionRef.current?.reload()}
+          />
+          {selectedKeys.length > 0 && (
+            <span className="role-toolbar__selchip">
+              已选 {selectedKeys.length} 项 <a onClick={clearSelection}>清空</a>
+            </span>
+          )}
         </div>
 
-        {/* 已选条件 Tag（单个移除，移除后页码重置；出现/消失由 flex 自动重分配高度） */}
+        {/* 已选条件 Tag（保留功能；单个移除后页码重置） */}
         {activeFilters.length > 0 && (
           <div className="role-filter-tags">
             <span className="role-filter-tags__label">已选条件：</span>
@@ -478,25 +588,28 @@ export default function RoleManage() {
           </div>
         )}
 
-        {/* 表格填充区：flex:1 撑满剩余高度；表格内部滚动 + 表头 sticky + 分页钉底 */}
-        <div className="role-table-fill">
+        {/* ⑲表格填充区：--ubody-h 由本处写入，less 锁 min-height（满屏核心） */}
+        <div
+          ref={tableFillRef}
+          className="role-table-fill"
+          style={tableFillStyle}
+        >
           <FillTable
             pro
-            headerTitle="角色列表"
             rowKey={(r: RoleVO) => r.id}
             actionRef={actionRef}
             columns={columns}
+            rowSelection={rowSelection}
+            onRow={onRow}
+            tableAlertRender={false} // 计数 chip 已在工具条
+            tableAlertOptionRender={false}
             search={false}
-            options={{ reload: true, density: false, setting: false }}
+            options={false} // 自带工具条停用，刷新在自定义工具条
             cardBordered={false}
-            // 只传横向滚动；纵向高度由 .role-table-fill 的 flex 布局管理
-            scroll={{ x: 1280 }}
-            // 固定每页 10 行（FillTable 自适应分页会按视口高度算 pageSize）
-            pagination={{
-              pageSize: 10,
-              defaultPageSize: 10,
-              showSizeChanger: false,
-            }}
+            tableLayout="fixed"
+            reservedHeight={52} // ★分页外移后内部仅需预留表头；与 TABLE_CHROME 对齐
+            scroll={{ x: 1200 }} // y 由 FillTable 按 boxH-reservedHeight 覆写(源码确认)
+            pagination={false} // ★内置分页停用，分页由底部通栏条承担（自管 ref 驱动）
             locale={{
               emptyText: (
                 <Empty
@@ -513,27 +626,62 @@ export default function RoleManage() {
                 </Empty>
               ),
             }}
-            request={async (params: {
-              current?: number;
-              pageSize?: number;
-            }) => {
+            request={async () => {
+              // ⑬任何重查（换页/筛选/刷新）清空选中，防跨页累积误操作
+              clearSelection();
               try {
-                // IPage → ProTable 结构适配在页面回调完成（§2.3，service 层保持原始类型）
+                // 页码唯一来源 = 自管 ref（不读 params——ProTable 内部分页已停用）
                 const page = await getRolePage({
                   ...filterRef.current,
-                  page: params.current,
-                  size: params.pageSize,
+                  page: pageRef.current,
+                  size: pageSizeRef.current,
                 });
-                return {
-                  data: page.records ?? [],
-                  total: page.total ?? 0,
-                  success: true,
-                };
+                const total = page.total ?? 0;
+                setDataTotal(total);
+                // 末页删空回退：一次性重查（无循环）
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (page.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                return { data: page.records ?? [], total, success: true };
               } catch (e) {
                 message.error((e as Error).message);
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
             }}
+          />
+        </div>
+
+        {/* 通栏分页条：总数居左 + 条数选择 + 跳页；钉在白卡底边（字典页同款） */}
+        <div
+          style={{
+            flexShrink: 0,
+            marginTop: 8,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ color: 'rgba(0,0,0,0.45)' }}>共 {dataTotal} 条</span>
+          <Pagination
+            size="small"
+            current={dataPage}
+            pageSize={dataPageSize}
+            total={dataTotal}
+            showSizeChanger
+            showQuickJumper
+            pageSizeOptions={[10, 20, 50]}
+            onChange={gotoPage}
           />
         </div>
       </div>
@@ -544,10 +692,9 @@ export default function RoleManage() {
         onClose={() => setFormOpen(false)}
         onSaved={() => {
           setFormOpen(false);
-          actionRef.current?.reload();
+          actionRef.current?.reload(); // 保持页码
         }}
       />
-
       <AssignMenuModal
         open={assignOpen}
         role={assignRole}
