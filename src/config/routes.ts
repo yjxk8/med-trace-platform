@@ -222,6 +222,13 @@ export const routes: RouteItem[] = [
         component: './MiConfig',
       },
       {
+        path: '/dept-config',
+        name: '科室配置管理',
+        icon: 'PartitionOutlined',
+        component: './DeptConfig',
+      },
+
+      {
         path: '/system',
         name: '系统设置',
         icon: 'SettingOutlined',

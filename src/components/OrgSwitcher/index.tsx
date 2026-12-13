@@ -8,8 +8,12 @@
  *   ④ 全空时调 GET /api/mi/detail/{orgId} 取 MiVO.name;localStorage 缓存 24h;
  *   软删 500/受限 403 静默,不 toast 轰炸
  * - 单行布局红线:<a> 自身 flex + 箭头 flexShrink:0,长名称省略收敛,两段永不换行
+ *
+ * ★2026-12-10 科室上下文升级(业务页按当前科室过滤的基础设施):
+ *   pickDept / 缺省回写 / 残留清理统一走 utils/deptContext —— 持久化 + 事件广播
+ *   + deptCode 快照预热;药品库存等业务页据此自动过滤,保证
+ *   「顶栏红框显示的科室 === 业务页查询的科室」(此前 isDefault 缺省只展示不落盘,两者会脱节)
  */
-
 import {
   ApartmentOutlined,
   BankOutlined,
@@ -23,11 +27,17 @@ import { useEffect, useMemo, useState } from 'react';
 import type { OrgItemVO } from '@/services/auth';
 import { fetchOrgContext } from '@/services/auth';
 import { getMiDetail, type MiVO } from '@/services/org/mi';
+// ★科室上下文单一事实源(与 orgContext 同构):getCurDeptId 读 / saveCurDeptId 写(含广播+快照预热)
+import {
+  getCurDeptId,
+  setCurDeptId as saveCurDeptId,
+} from '@/utils/deptContext';
 import { setOrgId, useOrgId } from '@/utils/orgContext';
 import { saveDynRoutes } from '@/utils/permission';
 
-/** 当前工作部门持久键(仅前端工作上下文,不影响数据权限) */
+/** 当前工作部门持久键(与 utils/deptContext 内部 key 一致,勿单独改动) */
 const CUR_DEPT_KEY = 'curDeptId';
+
 /** 机构名翻译缓存 TTL(机构改名低频,24h 兜底防陈旧) */
 const NAME_TTL = 24 * 3600 * 1000;
 
@@ -37,8 +47,8 @@ export default function OrgSwitcher() {
   const state = initialState as any;
   const perm = state?.perm;
   const vo = state?.login;
-  const orgId = useOrgId();
 
+  const orgId = useOrgId();
   const orgs: OrgItemVO[] = vo?.orgs ?? [];
   const isType1 = perm?.isAdmin === true && perm?.adminType === 1;
   /** type1 且带机构列表才给切换箭头(type1 但 orgs 空退化为纯展示) */
@@ -85,6 +95,24 @@ export default function OrgSwitcher() {
       setCurDeptId(null);
     }
   }, [myDepts, curDeptId]);
+
+  /**
+   * ★展示-持久对齐:顶栏展示的 curDept(含 isDefault 缺省回退)落盘到 deptContext,
+   * 保证「红框显示的科室 = 业务页过滤的科室」——此前缺省科室只展示不落盘,
+   * 业务页 getCurDeptId() 读到 null 走全量,与展示脱节。
+   * 管理员/无绑定分支:清掉历史残留(如普通员工退出后管理员登录同浏览器),
+   * 业务页随之回到全量口径(saveCurDeptId(null) 内部会广播事件)。
+   * 本组件不订阅该事件 → 无重渲染回路。
+   */
+  useEffect(() => {
+    if (myDepts.length > 0 && curDept) {
+      if (getCurDeptId() !== Number(curDept.deptId)) {
+        saveCurDeptId(Number(curDept.deptId));
+      }
+    } else if (myDepts.length === 0 && getCurDeptId() != null) {
+      saveCurDeptId(null);
+    }
+  }, [curDept, myDepts]);
 
   /** 静态解析链①②③(解析不到 → null,交由④详情翻译) */
   const staticOrgName = useMemo(() => {
@@ -167,10 +195,10 @@ export default function OrgSwitcher() {
     }
   };
 
-  /** 选当前工作部门(仅前端上下文,持久化) */
+  /** 选当前工作部门:本地态 + deptContext 落盘(持久化 + cur-dept 事件广播 + deptCode 快照预热) */
   const pickDept = (d: any) => {
     setCurDeptId(Number(d.deptId));
-    localStorage.setItem(CUR_DEPT_KEY, String(d.deptId));
+    saveCurDeptId(Number(d.deptId)); // ★业务页监听事件自动重查,无需刷新页面
     message.success(`当前部门:${d.deptName ?? `#${d.deptId}`}`);
     setDeptOpen(false);
   };
@@ -338,7 +366,13 @@ export default function OrgSwitcher() {
                       暂无配置
                     </Tag>
                   )}
-                  <span style={{ color: '#999', fontSize: 12, flexShrink: 0 }}>
+                  <span
+                    style={{
+                      color: '#999',
+                      fontSize: 12,
+                      flexShrink: 0,
+                    }}
+                  >
                     代码:{o.org.miCode}
                   </span>
                   {cur && (
@@ -368,7 +402,11 @@ export default function OrgSwitcher() {
 
       <Divider
         type="vertical"
-        style={{ height: 16, background: 'rgba(0,0,0,0.12)', flexShrink: 0 }}
+        style={{
+          height: 16,
+          background: 'rgba(0,0,0,0.12)',
+          flexShrink: 0,
+        }}
       />
 
       {/* ── 部门段:有个人绑定者可点开对话框;无绑定纯展示 '-' ── */}
@@ -470,7 +508,7 @@ export default function OrgSwitcher() {
             })}
           </div>
           <div style={{ color: '#999', fontSize: 12, marginTop: 12 }}>
-            所选部门仅作为当前工作上下文展示,不影响数据权限(权限由角色与部门绑定决定)
+            所选部门将作为库存查询等业务页的默认数据范围,不影响权限(权限由角色与部门绑定决定)
           </div>
         </Modal>
       )}

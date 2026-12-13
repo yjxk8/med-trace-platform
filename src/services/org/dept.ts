@@ -4,6 +4,20 @@
  * - GET /dept/tree?miId=&deptStatus= → 部门树（children 嵌套；miId 契约必传）
  * - POST /dept；PUT /dept（不允许改上级部门）；DELETE /dept/{id}（级联软删全部子孙）
  * - deptStatus：1启用 2禁用（tinyint 数字非布尔，比较一律 Number 归一化）
+ *
+ * ── 恢复说明（2026-12-12）────────────────────────────────────────────
+ * 本文件曾被 utils/deptcontext.ts 的内容误粘贴覆盖（症状：文件自引用 import
+ * '@/services/org/dept' + 缺 listPharmacyOptions 导出 → 库存页
+ * 「listPharmacyOptions is not a function」→ 白屏），现按原版逐字恢复。
+ *
+ * 与 utils/deptcontext.ts 的职责分工（勿再混，两个文件名只差几个字母）：
+ * - 本文件 = HTTP 服务封装（getDeptTree / 部门 CRUD / 药房下拉）；
+ * - utils/deptcontext.ts = 前端本地「当前工作科室」上下文（localStorage + 事件广播，
+ *   内部调本文件的 getDeptTree({ miId }) 做 deptId → deptCode 翻译）。
+ *
+ * 口径差异（有意设计，非冲突）：
+ * - listPharmacyOptions 传 deptStatus:1 → 下拉只列启用科室（用户可选范围）；
+ * - deptcontext 翻译链不传 deptStatus → 用户停在已停用科室时仍能解析出编码。
  */
 import { bizRequest } from '@/services/auth';
 import { getMiIdRequired } from '@/services/tenant';
@@ -14,6 +28,7 @@ export type DeptTreeNode = {
   id: number;
   miId: number;
   deptName: string;
+  /** 科室编码：库存表 pharmacy_code 的关联键（未配置 = 不参与库存关联） */
   deptCode?: string;
   parentId: number;
   deptPath?: string;
@@ -40,7 +55,10 @@ export async function getDeptTree(params: {
   miId: number;
   deptStatus?: number;
 }): Promise<DeptTreeNode[]> {
-  return bizRequest<DeptTreeNode[]>('/api/dept/tree', { method: 'GET', params });
+  return bizRequest<DeptTreeNode[]>('/api/dept/tree', {
+    method: 'GET',
+    params,
+  });
 }
 
 /** 新增：POST /dept（parentId 0=顶级） */
@@ -54,7 +72,9 @@ export async function createDept(
 }
 
 /** 修改：PUT /dept（不允许改上级部门——前端不提交 parentId） */
-export async function updateDept(data: DeptSaveParams): Promise<{ message: string }> {
+export async function updateDept(
+  data: DeptSaveParams,
+): Promise<{ message: string }> {
   return bizRequest<{ message: string }>('/api/dept', {
     method: 'PUT',
     data: cleanPayload(data),
@@ -63,11 +83,14 @@ export async function updateDept(data: DeptSaveParams): Promise<{ message: strin
 
 /** 删除（级联软删全部子孙）：DELETE /dept/{id} */
 export async function deleteDept(id: number): Promise<{ message: string }> {
-  return bizRequest<{ message: string }>(`/api/dept/${id}`, { method: 'DELETE' });
+  return bizRequest<{ message: string }>(`/api/dept/${id}`, {
+    method: 'DELETE',
+  });
 }
 
 // ==================== 药房下拉（供库存等业务模块复用，部门管理页不使用） ====================
 // ⚠️ 以下逻辑本轮未动，仅随文件保留；deptType 口径待后端确认后只改 PHARMACY_DEPT_TYPE
+
 /** 药房类型过滤值：待后端确认 deptType 取值后填入（如 'pharmacy'） */
 export const PHARMACY_DEPT_TYPE = '';
 
@@ -92,7 +115,9 @@ export function buildPharmacyOptions(
 
 /** 药房下拉数据源：启用部门树（miId 从租户上下文取）→ 拍平；会话级缓存 */
 let pharmacyCache: Promise<{ label: string; value: string }[]> | null = null;
-export function listPharmacyOptions(): Promise<{ label: string; value: string }[]> {
+export function listPharmacyOptions(): Promise<
+  { label: string; value: string }[]
+> {
   pharmacyCache ??= getDeptTree({ miId: getMiIdRequired(), deptStatus: 1 })
     .then(buildPharmacyOptions)
     .catch((e) => {

@@ -1,0 +1,263 @@
+// 科室配置页样式(非模块化引入,类名 dc- 前缀防冲突)
+// ★注:本文件为非模块化 less,禁止用 :global() 包选择器——非模块下 :global 是非法伪类,
+//   整条规则被浏览器丢弃(上一轮 Tabs 高度链失效、分页不钉底即此因)
+// 满屏契约与医疗机构页(MiManage)同构:
+//   Tabs 高度链(.dc-tabs→content-holder→tabpane→.dc-tab-body)
+//   + 表体定高(--dc-ubody 由 useFillHeight 实测写入,min-height 钉底,行少也撑满)
+//   + 通栏分页条钉白卡底边(TabPagination, flexShrink:0)
+
+// ===== 左栏树区 =====
+.dc-left__title {
+  padding: 4px 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: rgba(0, 0, 0, 0.85);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dc-search {
+  padding-bottom: 8px;
+  flex-shrink: 0;
+}
+
+.dc-left__count {
+  padding-bottom: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: #8c8c8c;
+  flex-shrink: 0;
+}
+
+.dc-left__tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 2px 8px;
+
+  .ant-tree-treenode {
+    padding: 1px 0;
+  }
+}
+
+.dc-tree-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+
+  .ant-tag {
+    margin-inline-end: 0;
+    margin-right: 0;
+    line-height: 18px;
+    flex-shrink: 0;
+  }
+}
+
+.dc-leaf-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #52c41a;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px rgba(82, 196, 26, 0.15);
+}
+
+.dc-tree-title__disabled {
+  color: #bfbfbf;
+}
+
+.dc-hit {
+  background: #ffe58f;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+// ===== 右栏 Tabs 高度链(内容高度逐层 100% 下传到 Tab) =====
+.dc-tabs {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+
+  > .ant-tabs-nav {
+    margin-bottom: 12px;
+    flex-shrink: 0;
+  }
+  > .ant-tabs-content-holder {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .ant-tabs-content {
+    height: 100%;
+  }
+  .ant-tabs-tabpane {
+    height: 100%;
+  }
+}
+
+// ===== Tab 骨架:工具条(收缩) + 表体填充区(flex:1) + 通栏分页(收缩钉底) =====
+.dc-tab-body {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+// 工具条(对齐机构管理 mi-toolbar 外观:灰底圆角、标题居左 + 图标文字按钮组 + 分隔线 + 已选 chip)
+.dc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  margin-bottom: 8px;
+  background: #f5f7fa;
+  border: 1px solid #f0f0f0;
+  border-radius: 8px;
+  flex-shrink: 0;
+
+  &__title {
+    font-weight: 600;
+    font-size: 14px;
+    color: rgba(0, 0, 0, 0.88);
+    margin-right: 6px;
+    white-space: nowrap;
+  }
+
+  // 按钮分组竖分隔线(同 mi-toolbar__divider)
+  &__divider {
+    width: 1px;
+    height: 16px;
+    background: #d9d9d9;
+    margin: 0 4px;
+    flex-shrink: 0;
+  }
+
+  .ant-btn-text {
+    padding-inline: 6px;
+  }
+
+  // 已选 chip(同 mi-toolbar__selchip:计数 + 清空链接)
+  &__chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    margin-left: 4px;
+    background: #e6f4ff;
+    color: #1677ff;
+    border-radius: 999px;
+    font-size: 12px;
+    line-height: 20px;
+    white-space: nowrap;
+
+    a {
+      color: #1677ff;
+      cursor: pointer;
+    }
+  }
+}
+
+
+// ★表体填充区:--dc-ubody 实测写入(tsx);
+//   .ant-table-body min-height 钉底 → 行数不足时表体仍撑满(与 MiManage 同款);
+//   scroll.y 由 tsx 传入 → 行多时表体内部滚动,表头固定,页面永不出滚动条
+.dc-table-fill {
+  position: relative;
+  overflow: hidden;
+
+  .ant-table-body {
+    min-height: var(--dc-ubody, 360px);
+  }
+
+  // 表头密度(定高,参与 TABLE_CHROME=52;调这里需同步常量)
+  .ant-table-thead > tr > th {
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+
+  // 行密度紧凑
+  .ant-table-tbody > tr > td {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+}
+
+// ===== 绑定人员弹窗 =====
+.dc-bind-tip {
+  font-size: 12px;
+  line-height: 20px;
+  color: #8c8c8c;
+  background: #fafafa;
+  border-radius: 4px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+
+.dc-candidate-list {
+  border: 1px solid #f0f0f0;
+  border-radius: 6px;
+  overflow: auto;
+  max-height: 300px;
+  margin-bottom: 4px;
+}
+
+.dc-candidate-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  cursor: pointer;
+  border-bottom: 1px solid #f5f5f5;
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background: #f5f7fa;
+  }
+
+  &__name {
+    color: rgba(0, 0, 0, 0.88);
+  }
+
+  &__account {
+    margin-left: auto;
+    color: #8c8c8c;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  &__post {
+    color: #8c8c8c;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+}
+// Tabs 内部高度链(plain 选择器,勿用 :global——非模块化 less 下非法会被整条丢弃)
+.dc-tabs {
+  display: flex;
+  flex-direction: column;
+
+  > .ant-tabs-nav {
+    flex-shrink: 0;
+  }
+  > .ant-tabs-content-holder {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .ant-tabs-content {
+    height: 100%;
+  }
+  .ant-tabs-tabpane {
+    height: 100%;
+  }
+}
