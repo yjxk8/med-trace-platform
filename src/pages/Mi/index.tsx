@@ -28,6 +28,7 @@ import type { CSSProperties, Key, MouseEvent as ReactMouseEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
+import TabPagination from '@/components/TabPagination';
 import { invalidateMiMap } from '@/hooks/useMi';
 import {
   buildMiIndex,
@@ -520,28 +521,12 @@ export default function MiManage() {
           />
         </div>
 
-        {/* 通栏分页条：总数居左 + 条数选择 + 跳页；钉在白卡底边（字典页同款） */}
-        <div
-          style={{
-            flexShrink: 0,
-            marginTop: 8,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
-        >
-          <span style={{ color: 'rgba(0,0,0,0.45)' }}>共 {dataTotal} 条</span>
-          <Pagination
-            size="small"
-            current={dataPage}
-            pageSize={dataPageSize}
-            total={dataTotal}
-            showSizeChanger
-            showQuickJumper
-            pageSizeOptions={[10, 20, 50]}
-            onChange={gotoPage}
-          />
-        </div>
+        <TabPagination
+          current={dataPage}
+          pageSize={dataPageSize}
+          total={dataTotal}
+          onChange={gotoPage}
+        />
       </div>
 
       <MiFormModal

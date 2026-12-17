@@ -1,0 +1,55 @@
+// 库存查询页局部样式（前缀 ds- 防冲突；契约与 txn/mi 系完全同构，六页基准）
+.ds-table-fill {
+  > .fill-table,
+  > :first-child {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .ant-card-body,
+  .ant-pro-card-body {
+    padding: 0 !important;
+  }
+  .ant-pro-table-list-toolbar,
+  .ant-pro-table-alert {
+    display: none !important;
+  }
+  .ant-table-body {
+    min-height: var(--ubody-h, 360px);
+  }
+  // 表头/行密度（六页基准 12px/10px；tsx 不再内联）
+  .ant-table-thead > tr > th {
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+  .ant-table-tbody > tr > td {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+}
+.ds-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  margin-bottom: 8px;
+  background: #f5f7fa;
+  border: 1px solid #f0f0f0;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+.ds-toolbar__title {
+  font-weight: 600;
+  font-size: 14px;
+  color: rgba(0, 0, 0, 0.88);
+  margin-right: 6px;
+  white-space: nowrap;
+}
+.ds-toolbar .ant-btn-text {
+  padding-inline: 6px;
+}

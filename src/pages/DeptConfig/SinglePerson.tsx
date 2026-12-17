@@ -17,6 +17,7 @@ import customParseFormat from 'dayjs/plugin/customParseFormat';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import DeptSelect from '@/components/DeptSelect';
 import DraggableModal from '@/components/DraggableModal';
+import TabPagination from '@/components/TabPagination';
 import {
   type DeptConfigTreeNode,
   deleteSinglePerson,
@@ -33,7 +34,6 @@ import {
   STATUS_OPTIONS,
   STATUS_TEXT,
 } from './constants';
-import TabPagination from './TabPagination';
 import { useFillHeight } from './useFillHeight';
 import './index.less';
 

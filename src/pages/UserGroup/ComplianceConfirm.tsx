@@ -3,8 +3,13 @@
  * 列表默认 status 不传 = 待办口径（后端默认查 1 待确认）
  * 详情 Drawer：payload parse+try-catch 后按 bizType 渲染影响清单
  * 审批：approve 对申请人本人禁用（4303 前端预判）；approve 返回「已驳回+rejectReason」
- *   按警告渲染（非异常，§7.3）；4301/4302 → 后端 toast + 刷新
+ * 按警告渲染（非异常，§7.3）；4301/4302 → 后端 toast + 刷新
+ *
+ * ★2026-12-12 统一到「用户管理范式」终态（与 mi/mi-config/drugstock/txn 同构）：
+ * 分页终态迁移（自管 ref + 外置 TabPagination + 末页回退）+ ⑲表体定高（TABLE_CHROME=52）
+ * + 工具条行（标题 + 刷新，options={false}）；reloadAndRest → reloadTable(true)
  */
+import { ReloadOutlined } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import { useModel } from '@umijs/max';
 import {
@@ -20,9 +25,11 @@ import {
   Tooltip,
   Typography,
 } from 'antd';
-import { useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
+import TabPagination from '@/components/TabPagination';
 import {
   approveConfirm,
   type ConfirmPayload,
@@ -38,6 +45,9 @@ import {
   renderDataScopeText,
 } from './shared';
 import './index.less';
+
+/** 表头扣减常数（分页外移+藏 toolbar 后仅剩表头≈47+缓冲；密度由 index.less 12px/10px 提供） */
+const TABLE_CHROME = 52;
 
 /** 当前登录用户 id（4303 预判用）——若工程登录态另有封装，替换此行获取方式即可 */
 function useCurrentUserId(): number | undefined {
@@ -63,11 +73,64 @@ export default function ComplianceConfirm() {
   const [detailLoading, setDetailLoading] = useState(false);
   const currentUserId = useCurrentUserId();
 
+  // ===== ★分页终态（自管 ref；ProTable 内部分页已停用） =====
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(10);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(10);
+  const [dataTotal, setDataTotal] = useState(0);
+
+  const gotoPage = useCallback((p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  }, []);
+
+  const reloadTable = useCallback((rest = false) => {
+    if (rest) {
+      pageRef.current = 1;
+      setDataPage(1);
+    }
+    actionRef.current?.reload();
+  }, []);
+
+  // ===== ★⑲ 表体定高测量契约 =====
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190;
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, []);
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
+
   const doSearch = () => {
     filterRef.current = {
       status: status != null ? Number(status) : undefined, // 不传=待办口径
     };
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const openDetail = (r: ConfirmVO) => {
@@ -81,7 +144,7 @@ export default function ComplianceConfirm() {
 
   const afterAct = () => {
     setDetail(null);
-    actionRef.current?.reload();
+    reloadTable(); // 保持页码；末页删空由 request 回退兜底
   };
 
   const doApprove = (vo: ConfirmVO) => {
@@ -103,7 +166,7 @@ export default function ComplianceConfirm() {
           afterAct();
         } catch (e) {
           message.error((e as Error).message); // 4301/4302 原文
-          actionRef.current?.reload();
+          reloadTable();
           throw e;
         }
       },
@@ -146,7 +209,12 @@ export default function ComplianceConfirm() {
   };
 
   const columns: ProColumns<ConfirmVO>[] = [
-    { title: '确认单号', dataIndex: 'confirmNo', width: '12%', ellipsis: true },
+    {
+      title: '确认单号',
+      dataIndex: 'confirmNo',
+      width: '12%',
+      ellipsis: true,
+    },
     {
       title: '业务类型',
       dataIndex: 'bizType',
@@ -242,6 +310,7 @@ export default function ComplianceConfirm() {
           flexDirection: 'column',
         }}
       >
+        {/* 筛选行 */}
         <div
           style={{ display: 'flex', gap: 8, marginBottom: 8, flexShrink: 0 }}
         >
@@ -265,46 +334,82 @@ export default function ComplianceConfirm() {
             onClick={() => {
               setStatus(undefined);
               filterRef.current = {};
-              actionRef.current?.reloadAndRest?.();
+              reloadTable(true);
             }}
           >
             重置
           </Button>
         </div>
-        <div className="group-table-fill">
+
+        {/* 工具条行（自画标题 + 刷新；ProTable toolbar 已由 less 藏掉） */}
+        <div className="group-toolbar">
+          <span className="group-toolbar__title">合规确认单</span>
+          <span className="group-toolbar__divider" />
+          <Button
+            type="text"
+            icon={<ReloadOutlined />}
+            title="刷新"
+            onClick={() => reloadTable()}
+          />
+        </div>
+
+        {/* ★⑲ 表格填充区 */}
+        <div
+          ref={tableFillRef}
+          className="group-table-fill"
+          style={tableFillStyle}
+        >
           <FillTable
             pro
-            headerTitle="合规确认单"
             rowKey={(r: ConfirmVO) => String(r.id)}
             actionRef={actionRef}
             columns={columns}
             search={false}
-            options={{ reload: true, density: false, setting: false }}
+            options={false}
             tableLayout="fixed"
-            pagination={{
-              pageSize: 10,
-              defaultPageSize: 10,
-              showSizeChanger: false,
-            }}
-            request={async (params: {
-              current?: number;
-              pageSize?: number;
-            }) => {
+            reservedHeight={TABLE_CHROME}
+            pagination={false}
+            request={async () => {
               try {
+                // 页码唯一来源 = 自管 ref（不读 params）
                 const res = await fetchConfirmPage({
-                  page: params.current ?? 1,
-                  size: params.pageSize ?? 10,
+                  page: pageRef.current,
+                  size: pageSizeRef.current,
                   ...filterRef.current,
                 });
-                return { data: res.records, total: res.total, success: true };
+                const total = res.total ?? 0;
+                setDataTotal(total);
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (res.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                return { data: res.records ?? [], total, success: true };
               } catch (e) {
                 message.error((e as Error).message);
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
             }}
           />
         </div>
+
+        <TabPagination
+          current={dataPage}
+          pageSize={dataPageSize}
+          total={dataTotal}
+          onChange={gotoPage}
+        />
       </div>
+
       <Drawer
         title={`确认单详情${detail ? ` · ${detail.confirmNo}` : ''}`}
         open={!!detail}
@@ -414,6 +519,7 @@ export default function ComplianceConfirm() {
           </>
         )}
       </Drawer>
+
       {detailLoading && null}
     </PageFill>
   );

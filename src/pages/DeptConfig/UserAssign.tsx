@@ -7,6 +7,7 @@ import {
 import { App, Button, Checkbox, Empty, Input, Table } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
 import DraggableModal from '@/components/DraggableModal';
+import TabPagination from '@/components/TabPagination';
 import {
   type AvailableUserItem,
   bindDeptUsers,
@@ -17,7 +18,6 @@ import {
   unbindDeptUsers,
 } from '@/services/org/deptConfig';
 import { hasPerm, PERM } from './constants';
-import TabPagination from './TabPagination';
 import { useFillHeight } from './useFillHeight';
 import './index.less';
 

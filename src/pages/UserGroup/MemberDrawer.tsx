@@ -1,6 +1,6 @@
 /**
  * 成员管理 Drawer（P0 核心）—— 方案 §4.3
- * 顶部组摘要（名称/编码/麻精 Tag/到期 Tag）→ 筛选（keyword + deptId 部门选择）
+ * 顶部工具条（成员总数标题 + 刷新）→ 筛选（keyword + deptId + 批量加入/移出）
  * → 成员表（ghost 行「已注销用户」占位、禁勾）→ rowSelection 批量移出
  * 成员变更后 onMembersChanged() → 父列表刷新 memberCount
  *
@@ -8,8 +8,17 @@
  * 部门筛选项 = 树递归拍平（含各级子部门，禁用置灰）。
  * ⚠️ rowKey 为 u{userId}/g{绑定行id} 防撞前缀——批量移出前必须剥前缀取真实 userId
  * （直接 Number('u5') = NaN，已修）。
+ *
+ * ★2026-12-12 统一到「用户管理范式」终态（与 mi/mi-config/drugstock/txn 同构）：
+ * - 分页终态迁移：pagination={false} + 自管 ref（request 不读 params）+ 外置 TabPagination
+ *   + 末页删空回退；reloadAndRest → reloadTable(true)
+ * - ⑲表体定高契约：ResizeObserver 实测 .member-fill 高度写 --ubody-h（弃
+ *   calc(100vh-300px) 死值——抽屉头部/筛选行高度变化时自适配）；
+ *   Drawer body 显式 flex column（styles.body）撑起 flex 链
+ * - ⚠️ 抽屉每次打开必须重置 pageRef=1（自管 ref 不会随 destroyOnHidden 重挂载归零）
+ * - 成员总数展示从 ProTable headerTitle 移入工具条行标题「成员列表（N）」
  */
-import { PlusOutlined } from '@ant-design/icons';
+import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
   App,
@@ -21,9 +30,10 @@ import {
   Tooltip,
   TreeSelect,
 } from 'antd';
-import type { Key } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import type { CSSProperties, Key } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
+import TabPagination from '@/components/TabPagination';
 import { type DeptTreeNode, getDeptTree } from '@/services/org/dept';
 import {
   batchRemoveMembers,
@@ -39,6 +49,9 @@ import {
   renderValidToCell,
 } from './shared';
 import './index.less';
+
+/** 表头扣减常数（分页外移+藏 toolbar 后仅剩表头≈47+缓冲；密度由 index.less 12px/10px 提供） */
+const TABLE_CHROME = 52;
 
 interface Props {
   open: boolean;
@@ -65,8 +78,60 @@ export default function MemberDrawer({
   >([]);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
   const [addOpen, setAddOpen] = useState(false);
-  /** 成员总数以分页请求为准（group.memberCount 增删后不随 prop 刷新） */
-  const [memberTotal, setMemberTotal] = useState(0);
+
+  // ===== ★分页终态（自管 ref；ProTable 内部分页已停用） =====
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(10);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(10);
+  /** 成员总数（替代原 memberTotal）：request 回写，工具条行标题展示 */
+  const [dataTotal, setDataTotal] = useState(0);
+
+  const gotoPage = useCallback((p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  }, []);
+
+  const reloadTable = useCallback((rest = false) => {
+    if (rest) {
+      pageRef.current = 1;
+      setDataPage(1);
+    }
+    actionRef.current?.reload();
+  }, []);
+
+  // ===== ★⑲ 表体定高测量契约（deps 含 open：destroyOnHidden 重挂载后重测） =====
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190;
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, [open]);
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
 
   useEffect(() => {
     if (!open || !group) return;
@@ -74,11 +139,20 @@ export default function MemberDrawer({
     setDeptId(undefined);
     filterRef.current = {};
     setSelectedRowKeys([]);
-    setMemberTotal(0);
+    // ★抽屉每次打开重置分页（自管 ref 不随重挂载归零——必踩点）
+    pageRef.current = 1;
+    pageSizeRef.current = 10;
+    setDataPage(1);
+    setDataPageSize(10);
+    setDataTotal(0);
     getDeptTree({ miId: Number(group.miId) })
       .then((t) => {
         // 递归拍平：树 → TreeSelect 平铺选项（含各级子部门；禁用置灰）
-        const flat: { title: string; value: number; disabled?: boolean }[] = [];
+        const flat: {
+          title: string;
+          value: number;
+          disabled?: boolean;
+        }[] = [];
         const walk = (nodes: DeptTreeNode[]): void => {
           nodes.forEach((d) => {
             flat.push({
@@ -96,15 +170,18 @@ export default function MemberDrawer({
   }, [open, group]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const doSearch = () => {
-    filterRef.current = { keyword: keyword.trim() || undefined, deptId };
-    actionRef.current?.reloadAndRest?.();
+    filterRef.current = {
+      keyword: keyword.trim() || undefined,
+      deptId,
+    };
+    reloadTable(true);
   };
 
   const doReset = () => {
     setKeyword('');
     setDeptId(undefined);
     filterRef.current = {};
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const removeMembers = (ids: number[]) => {
@@ -119,7 +196,7 @@ export default function MemberDrawer({
           const res = await batchRemoveMembers(group.id, ids);
           message.success(`已移出 ${res?.removed ?? ids.length} 名成员`);
           setSelectedRowKeys([]);
-          actionRef.current?.reload();
+          reloadTable(); // 保持页码；末页删空由 request 回退兜底
           onMembersChanged(); // 父列表 memberCount 同步
         } catch (e) {
           message.error((e as Error).message);
@@ -213,13 +290,31 @@ export default function MemberDrawer({
       onClose={onClose}
       size={920}
       destroyOnHidden
+      // ★抽屉 body 显式 flex column：撑起「工具条 → 筛选行 → member-fill(flex:1) → 分页条」链
+      styles={{
+        body: { display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+      }}
     >
+      {/* 工具条行（自画标题 + 刷新；ProTable toolbar 已由 less 藏掉） */}
+      <div className="group-toolbar">
+        <span className="group-toolbar__title">成员列表（{dataTotal}）</span>
+        <span className="group-toolbar__divider" />
+        <Button
+          type="text"
+          icon={<ReloadOutlined />}
+          title="刷新"
+          onClick={() => reloadTable()}
+        />
+      </div>
+
+      {/* 筛选 + 批量操作行 */}
       <div
         style={{
           display: 'flex',
           gap: 8,
           marginBottom: 8,
           flexWrap: 'wrap',
+          flexShrink: 0,
         }}
       >
         <Input
@@ -266,39 +361,52 @@ export default function MemberDrawer({
           批量移出（{selectedRowKeys.length}）
         </Button>
       </div>
-      <div className="member-fill">
+
+      {/* ★⑲ 表格填充区：--ubody-h 由本处写入，index.less 锁 min-height */}
+      <div ref={tableFillRef} className="member-fill" style={tableFillStyle}>
         <FillTable
           pro
           search={false}
-          options={{ reload: true, density: false, setting: false }}
-          headerTitle={`成员列表（${memberTotal}）`}
+          options={false}
           rowKey={(r: MemberVO) =>
             r.userId != null ? `u${r.userId}` : `g${r.id}`
           }
           actionRef={actionRef}
           columns={columns}
           tableLayout="fixed"
-          pagination={{
-            pageSize: 10,
-            defaultPageSize: 10,
-            showSizeChanger: false,
-          }}
+          reservedHeight={TABLE_CHROME}
+          pagination={false}
           rowSelection={{
             selectedRowKeys,
             onChange: (keys) => setSelectedRowKeys(keys),
             // ghost 行 userId=null 无法参与 batch-remove（按 userIds）→ 禁勾【反馈⑩】
             getCheckboxProps: (r: MemberVO) => ({ disabled: r.userId == null }),
           }}
-          request={async (params: { current?: number; pageSize?: number }) => {
+          request={async () => {
             if (!group?.id) return { data: [], total: 0, success: false };
             try {
+              // 页码唯一来源 = 自管 ref（不读 params）
               const res = await fetchMembersPage(group.id, {
-                page: params.current ?? 1,
-                size: params.pageSize ?? 10,
+                page: pageRef.current,
+                size: pageSizeRef.current,
                 ...filterRef.current,
               });
-              setMemberTotal(res.total);
-              return { data: res.records, total: res.total, success: true };
+              const total = res.total ?? 0;
+              setDataTotal(total);
+              const lastPage = Math.max(
+                1,
+                Math.ceil(total / pageSizeRef.current),
+              );
+              if (
+                (res.records ?? []).length === 0 &&
+                pageRef.current > lastPage
+              ) {
+                pageRef.current = lastPage;
+                setDataPage(lastPage);
+                actionRef.current?.reload();
+                return { data: [], total, success: true };
+              }
+              return { data: res.records ?? [], total, success: true };
             } catch (e) {
               message.error((e as Error).message);
               return { data: [], total: 0, success: false };
@@ -306,12 +414,21 @@ export default function MemberDrawer({
           }}
         />
       </div>
+
+      {/* 通栏分页条：钉抽屉底边 */}
+      <TabPagination
+        current={dataPage}
+        pageSize={dataPageSize}
+        total={dataTotal}
+        onChange={gotoPage}
+      />
+
       <MemberAddModal
         open={addOpen}
         group={group}
         onClose={() => setAddOpen(false)}
         onAdded={() => {
-          actionRef.current?.reload();
+          reloadTable();
           onMembersChanged();
         }}
       />

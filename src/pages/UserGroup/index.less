@@ -2,61 +2,68 @@
 // 用户组域 · 目录级共享样式表(本目录唯一 less;非模块化,按页面入口加载)
 // 消费契约(用到类名的页面入口必须自行 import './index.less';
 // 父页代载不保证直进生效——历史坑:审计/合规页直进塌陷):
-//   index.tsx           用户组列表 → group-table-fill / narcotic-row / group-filter-tags*
-//   AuditAuth.tsx       授权审计   → group-table-fill        【本轮补 import】
-//   ComplianceConfirm   合规确认   → group-table-fill        【本轮补 import】
-//   MemberDrawer.tsx    成员抽屉   → member-fill             【本轮补防御 import】
-// 列表页 flex 链路:筛选区(fixed) → Tag行(fixed) → .group-table-fill(flex:1)
-//   → pro-card → card-body → table-wrapper → .ant-table(内滚+sticky) → 分页钉底
+// index.tsx 用户组列表 → group-table-fill / narcotic-row / group-filter-tags* / group-toolbar*
+// AuditAuth.tsx 授权审计 → group-table-fill / group-toolbar*
+// ComplianceConfirm 合规确认 → group-table-fill / group-toolbar*
+// MemberDrawer.tsx 成员抽屉 → member-fill / group-toolbar*(Drawer body 已设 flex column)
+//
+// ★2026-12-12 统一到全站「用户管理范式」终态(与 mi/mi-config/drugstock/txn 同构):
+// - 结构锚点:FillTable 根 absolute 钉满(fill 容器 position:relative 由页面 tsx 内联供给)
+// - 表体定高契约:--ubody-h 由页面 tsx ResizeObserver 实测写入;min-height 同值 →
+//   行数不足表体不塌,外置分页条恒贴底
+// - ProTable toolbar/options 已停用(options={false});残渲染工具条/警示条 display:none 兜底
+// - 分页外移:白卡/抽屉底边通栏 TabPagination(共享组件)——表内 .ant-table-pagination 不再渲染
+// - 行/表头密度 12px/10px(全站基准,TABLE_CHROME=52 的前提)
+// - 弃用旧方案(pro-card/wrapper/table 层层 flex + sticky 表头 + .ant-table-pagination 钉底):
+//   scroll.y 内滚下表头天然在 body 之外,无需 sticky;分页钉底交给通栏条
 // ============================================================================
-.group-table-fill {
+
+// 列表 fill 容器(用户组列表/授权审计/合规确认三页 + 成员抽屉共用契约)
+.group-table-fill,
+.member-fill {
+  > .fill-table,
+  > :first-child {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  // ProTable 外壳内距清零(antd Card 与 ProCard 两套命名都覆盖)
+  .ant-card-body,
+  .ant-pro-card-body {
+    padding: 0 !important;
+  }
+  // 残渲染的空工具条/警示条:不占位(标题/刷新由页面自画工具条行承担;
+  // 成员抽屉勾选计数由「批量移出(N)」按钮承担,选中 Alert 被藏不影响操作)
+  .ant-pro-table-list-toolbar,
+  .ant-pro-table-alert {
+    display: none !important;
+  }
+  // ★表体 min-height 钉底:antd 内联 max-height = scroll.y,此处补 min-height = 同值
+  .ant-table-body {
+    min-height: var(--ubody-h, 360px);
+  }
+  // 表头/行密度(全站基准;表头定高参与 TABLE_CHROME=52 常数)
+  .ant-table-thead > tr > th {
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+  .ant-table-tbody > tr > td {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+}
+
+// 成员抽屉 fill 容器补充:抽屉 body 已 flex column(见 MemberDrawer styles.body),
+// 本容器 flex:1 吃掉剩余高度,高度实测由 tsx ResizeObserver 完成
+.member-fill {
   flex: 1;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
   overflow: hidden;
-
-  .ant-pro-card {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .ant-pro-card-body {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    padding-bottom: 0;
-  }
-
-  .ant-table-wrapper {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .ant-table {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-  }
-
-  .ant-table-thead > tr > th {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-  }
-
-  .ant-table-pagination.ant-pagination {
-    flex-shrink: 0;
-    margin: 12px 0 4px;
-  }
+  position: relative;
 }
 
 // 麻精敏感组整行浅红底(§3.1,仅用户组列表消费)
@@ -64,40 +71,38 @@
   background: #fff1f0;
 }
 
-// Drawer 内成员表:固定可视高 + 同款 flex 链路(内滚+表头 sticky+分页钉底)
-.member-fill {
-  height: calc(100vh - 300px);
-  min-height: 0;
+// ===== 列表/抽屉通用工具条(标题 + 动作按钮 + 分隔线 + 刷新;规格对齐 .mi-toolbar/.txn-toolbar)=====
+.group-toolbar {
   display: flex;
-  flex-direction: column;
-  overflow: hidden;
-
-  .ant-table-wrapper {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .ant-table {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-  }
-
-  .ant-table-thead > tr > th {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-  }
-
-  .ant-table-pagination.ant-pagination {
-    flex-shrink: 0;
-    margin: 12px 0 4px;
-  }
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  margin-bottom: 8px;
+  background: #f5f7fa;
+  border: 1px solid #f0f0f0;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+.group-toolbar__title {
+  font-weight: 600;
+  font-size: 14px;
+  color: rgba(0, 0, 0, 0.88);
+  margin-right: 6px;
+  white-space: nowrap;
+}
+.group-toolbar__divider {
+  width: 1px;
+  height: 16px;
+  background: #dcdfe6;
+  margin: 0 6px;
+  flex-shrink: 0;
+}
+.group-toolbar .ant-btn-text {
+  padding-inline: 6px;
 }
 
+// 已选条件 Tag 行(仅用户组列表消费)
 .group-filter-tags {
   display: flex;
   flex-wrap: wrap;
@@ -105,13 +110,11 @@
   margin: -4px 0 10px;
   flex-shrink: 0;
 }
-
 .group-filter-tags__label {
   color: #8c8c8c;
   font-size: 12px;
   margin-right: 6px;
 }
-
 .group-filter-tags__item {
   margin-inline-end: 4px;
 }

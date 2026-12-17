@@ -1,15 +1,27 @@
 /**
  * 用户组管理（列表页）—— 范式对齐 User/Role 页：
  * PageFill + 白卡 + 手动筛选行 + 已选条件 Tag 行 + FillTable(pro) + App.useApp
- * 契约：《用户组管理 · 前端开发方案 v1》§3；后端 v1.1 收缩口径（④⑤⑥⑦ 封存 → 占位）
+ * 契约：《用户组管理 · 前端开发方案 v1》§3；后端 v1.1 收缩口径（④⑤⑥⑦ 封存 → v1.2 陆续解封）
  *
  * 差异执行（对齐工程现行规则）：
  * - 启停/删除用 Modal.confirm（失败 toast + throw 保持开启），非方案稿的 Popconfirm；
  * - 机构筛选暂不渲染（反馈② 无机构 options 接口）；
- * - 绑定授权/查看审计：disabled + Tooltip 占位（不隐藏，能力位可见）；
+ * - 绑定授权/查看审计：v1.2 解封④⑥，能力位在「更多」Dropdown 内；
  * - 麻精敏感组整行浅红底（rowClassName + .narcotic-row）。
  * 红线：删除文案必须含「将同时移出全部组内成员，且不可恢复」；启用过期组 → 后端文案原样 toast。
  * ⚠️ FillTable 非泛型：回调参数显式注解（TS7006）
+ *
+ * ★2026-12-12 统一到「用户管理范式」终态（与 mi/mi-config/drugstock/txn 同构）：
+ * ① 分页终态迁移：pagination={false} 拔掉 ProTable 内部分页状态机；页码唯一来源 = 自管 ref
+ *    （request 不读 params）；gotoPage = 分页唯一驱动入口（切条数回第 1 页）；
+ *    通栏 TabPagination 钉白卡底边（总数居左 + 条数切换 + 跳页）；末页删空自动回退
+ *    ⚠️ 原 reloadAndRest 全部替换为 reloadTable(true)——内置分页停用后 rest 语义失效，
+ *       页码归位必须由 ref 承担（切筛选停旧页/空页的雷）
+ * ② 满屏契约：⑲表体定高（TABLE_CHROME=52 + --ubody-h 测高写入 + less min-height 钉底）
+ *    + reservedHeight=52
+ * ③ 范式对齐：工具条 = 「用户组列表」标题 + ＋新建用户组 + 分隔线 + 刷新
+ *    （新建从筛选行移入工具条，对齐 mi/mi-config/txn；行内操作列保留）；options={false}
+ * ④ 行/表头密度统一交 index.less（12px/10px，全站基准）
  */
 import {
   ApartmentOutlined,
@@ -17,9 +29,11 @@ import {
   EditOutlined,
   MoreOutlined,
   PlusOutlined,
+  ReloadOutlined,
   TeamOutlined,
 } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
+import { history } from '@umijs/max';
 import type { MenuProps } from 'antd';
 import {
   App,
@@ -33,9 +47,11 @@ import {
   Tag,
   Tooltip,
 } from 'antd';
-import { useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
+import TabPagination from '@/components/TabPagination';
 import {
   changeUserGroupStatus,
   deleteUserGroup,
@@ -60,10 +76,12 @@ import {
   renderValidToCell,
 } from './shared';
 import './index.less';
-import { history } from '@umijs/max';
+
+/** 表头扣减常数（分页外移+藏 toolbar 后仅剩表头≈47+缓冲；微调口诀：表底被裁→调大；
+ *  表底与分页条见缝→调小。行/表头密度由 index.less 12px/10px 提供） */
+const TABLE_CHROME = 52;
 
 type FilterKey = 'keyword' | 'groupType' | 'isNarcoticGroup' | 'status';
-
 interface ActiveFilter {
   key: FilterKey;
   label: string;
@@ -80,6 +98,62 @@ function findLabel(
 export default function UserGroupManage() {
   const { message } = App.useApp();
   const actionRef = useRef<ActionType | undefined>(undefined);
+
+  // ===== ★分页终态（自管 ref；ProTable 内部分页已停用） =====
+  // ref = request 闭包唯一页码来源；state = 通栏分页条显示值；切条数回第 1 页
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(10);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(10);
+  const [dataTotal, setDataTotal] = useState(0);
+
+  /** 分页唯一驱动入口：改 ref → 同步 state → reload（TabPagination onChange 直连） */
+  const gotoPage = useCallback((p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  }, []);
+
+  /** 重查助手；rest=true 回第 1 页（等价替代原 reloadAndRest） */
+  const reloadTable = useCallback((rest = false) => {
+    if (rest) {
+      pageRef.current = 1;
+      setDataPage(1);
+    }
+    actionRef.current?.reload();
+  }, []);
+
+  // ===== ★⑲ 表体定高测量契约 =====
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190; // 视口兜底（mi 系同款）
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, []);
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
 
   // ===== 筛选（受控态 + filterRef 快照，查询时生效）=====
   const [keyword, setKeyword] = useState('');
@@ -98,6 +172,7 @@ export default function UserGroupManage() {
   const [editing, setEditing] = useState<UserGroupVO | null>(null);
   const [drawerGroup, setDrawerGroup] = useState<UserGroupVO | null>(null);
   const [grantGroup, setGrantGroup] = useState<UserGroupVO | null>(null);
+
   const activeFilters = useMemo<ActiveFilter[]>(() => {
     const arr: ActiveFilter[] = [];
     const k = keyword.trim();
@@ -127,7 +202,7 @@ export default function UserGroupManage() {
       isNarcoticGroup: narcotic,
       status,
     };
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const doReset = () => {
@@ -136,7 +211,7 @@ export default function UserGroupManage() {
     setNarcotic(undefined);
     setStatus(undefined);
     filterRef.current = {};
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const removeFilter = (key: FilterKey) => {
@@ -147,7 +222,7 @@ export default function UserGroupManage() {
     const next = { ...filterRef.current };
     delete next[key];
     filterRef.current = next;
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const openEdit = (r: UserGroupVO) => {
@@ -159,7 +234,7 @@ export default function UserGroupManage() {
       .catch(() => {});
   };
 
-  // ===== 行操作（失败 toast 后端原文 + throw 保持确认框开启）=====
+  // ===== 行操作（失败 toast 后端原文 + throw 保持确认框开启；保持页码，末页删空由 request 回退兜底）=====
   const removeGroup = (r: UserGroupVO) => {
     Modal.confirm({
       title: `删除用户组「${r.groupName}」？`,
@@ -171,7 +246,7 @@ export default function UserGroupManage() {
         try {
           await deleteUserGroup(r.id);
           message.success('删除成功');
-          actionRef.current?.reload();
+          reloadTable();
         } catch (e) {
           message.error((e as Error).message);
           throw e;
@@ -195,7 +270,7 @@ export default function UserGroupManage() {
         try {
           const res = await changeUserGroupStatus(r.id, disable ? 2 : 1);
           message.success(res?.message || (disable ? '已停用' : '已启用'));
-          actionRef.current?.reload();
+          reloadTable();
         } catch (e) {
           message.error((e as Error).message); // 过期组启用 → 后端文案原样
           throw e;
@@ -204,7 +279,7 @@ export default function UserGroupManage() {
     });
   };
 
-  // ===== 列定义=====
+  // ===== 列定义（行/表头密度统一交 index.less 12px/10px）=====
   const columns: ProColumns<UserGroupVO>[] = [
     {
       title: '组编码',
@@ -309,7 +384,7 @@ export default function UserGroupManage() {
             key: 'audit',
             icon: <TeamOutlined />,
             label: '查看审计',
-            onClick: () => history.push('/org/audit/auth'),
+            onClick: () => history.push('/org/audit/auth'), // v1.2 解封⑥
           },
           { type: 'divider' as const },
           {
@@ -383,7 +458,7 @@ export default function UserGroupManage() {
           flexDirection: 'column',
         }}
       >
-        {/* 筛选区（机构筛选待反馈②接口） */}
+        {/* 筛选区（机构筛选待反馈②接口；新建按钮已移入下方工具条） */}
         <div
           style={{ display: 'flex', gap: 8, marginBottom: 8, flexShrink: 0 }}
         >
@@ -423,18 +498,8 @@ export default function UserGroupManage() {
             查询
           </Button>
           <Button onClick={doReset}>重置</Button>
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            style={{ marginLeft: 'auto' }}
-            onClick={() => {
-              setEditing(null);
-              setFormOpen(true);
-            }}
-          >
-            新建用户组
-          </Button>
         </div>
+
         {activeFilters.length > 0 && (
           <div className="group-filter-tags">
             <span className="group-filter-tags__label">已选条件：</span>
@@ -450,22 +515,46 @@ export default function UserGroupManage() {
             ))}
           </div>
         )}
-        <div className="group-table-fill">
+
+        {/* 工具条行（自画标题 + 新建 + 刷新；ProTable toolbar 已由 less 藏掉） */}
+        <div className="group-toolbar">
+          <span className="group-toolbar__title">用户组列表</span>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => {
+              setEditing(null);
+              setFormOpen(true);
+            }}
+          >
+            新建用户组
+          </Button>
+          <span className="group-toolbar__divider" />
+          <Button
+            type="text"
+            icon={<ReloadOutlined />}
+            title="刷新"
+            onClick={() => reloadTable()}
+          />
+        </div>
+
+        {/* ★⑲ 表格填充区：--ubody-h 由本处写入，index.less 锁 min-height（满屏核心） */}
+        <div
+          ref={tableFillRef}
+          className="group-table-fill"
+          style={tableFillStyle}
+        >
           <FillTable
             pro
-            headerTitle="用户组列表"
             rowKey={(r: UserGroupVO) => String(r.id)}
             actionRef={actionRef}
             columns={columns}
             search={false}
-            options={{ reload: true, density: false, setting: false }}
+            options={false} // ★toolbar 停用（标题/新建/刷新在上方工具条行）
             cardBordered={false}
             tableLayout="fixed"
-            pagination={{
-              pageSize: 10,
-              defaultPageSize: 10,
-              showSizeChanger: false,
-            }}
+            reservedHeight={TABLE_CHROME} // ★分页外移后内部仅需预留表头
+            pagination={false} // ★内置分页停用，页码唯一来源 = 自管 ref
             // 麻精敏感组整行浅红底（§3.1）
             rowClassName={(r: UserGroupVO) =>
               String(r.isNarcoticGroup) === NARCOTIC.YES ? 'narcotic-row' : ''
@@ -489,39 +578,63 @@ export default function UserGroupManage() {
                 </Empty>
               ),
             }}
-            request={async (params: {
-              current?: number;
-              pageSize?: number;
-            }) => {
+            request={async () => {
               try {
+                // 页码唯一来源 = 自管 ref（不读 params——ProTable 内部分页已停用）
                 const res = await fetchUserGroupPage({
-                  page: params.current ?? 1,
-                  size: params.pageSize ?? 10,
+                  page: pageRef.current,
+                  size: pageSizeRef.current,
                   ...filterRef.current,
                 });
-                return { data: res.records, total: res.total, success: true };
+                const total = res.total ?? 0;
+                setDataTotal(total);
+                // 末页删空回退（删除末页最后一条后）：一次性重查，无循环
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (res.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                return { data: res.records ?? [], total, success: true };
               } catch (e) {
                 message.error((e as Error).message);
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
             }}
           />
         </div>
+
+        {/* 通栏分页条：总数居左 + 条数切换 + 跳页；钉白卡底边（共享 TabPagination） */}
+        <TabPagination
+          current={dataPage}
+          pageSize={dataPageSize}
+          total={dataTotal}
+          onChange={gotoPage}
+        />
       </div>
+
       <GroupFormModal
         open={formOpen}
         editing={editing}
         onClose={() => setFormOpen(false)}
         onSaved={() => {
           setFormOpen(false);
-          actionRef.current?.reload();
+          reloadTable(); // 保持页码；末页删空由 request 回退兜底
         }}
       />
       <MemberDrawer
         open={!!drawerGroup}
         group={drawerGroup}
         onClose={() => setDrawerGroup(null)}
-        onMembersChanged={() => actionRef.current?.reload()}
+        onMembersChanged={() => reloadTable()}
       />
       <GrantDrawer
         open={!!grantGroup}

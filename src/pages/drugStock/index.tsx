@@ -5,50 +5,42 @@
  * - 分组/汇总一律后端算（架构铁律 §5-9）：组头四个汇总字段直绑，前端零计算
  *
  * 展示形态：树形表格 —— 组头行 colSpan 合并展示汇总，子行为批次明细
- * 实现说明：交接文档 P0-2 建议 flatMap 摊平 + colSpan；弃用摊平方案 ——
- * 摊平后 dataSource 长度（组头+子行）> pageSize 且 ≥ total 时触发 antd Table
- * 本地切片，翻页渲染错行。树形模式 dataSource 恒为组数 ≤ size，天然规避
+ * （弃交接文档 P0-2 摊平方案：摊平后 dataSource 长度 > pageSize 且 ≥ total
+ * 会触发 antd 本地切片翻页错行；树形模式 dataSource 恒为组数 ≤ size，天然规避）
  *
- * 列结构（10 列，2026-xx 调整：删除基本单位/包装单位/科室三列，单位拼进数量列）：
- * [药品名称][规格][生产厂家][批次号][生产日期][有效期][库存数量][药箱][创建时间][操作]
- * 数量口径：组头 = 换算汇总「2盒7支」（formatTotalInventory）；子行 = 原始「27支」
- * 包装换算率（1 盒 = 10 支）仅在组头带第二行展示，无独立列
+ * 列结构（10 列）：[药品名称][规格][生产厂家][批次号][生产日期][有效期][库存数量][药箱][创建时间][操作]
+ * 数量口径：组头 = 换算汇总「2盒7支」；子行 = 原始「27支」；包装换算率仅组头第二行展示
  *
- * 筛选：药品名称模糊查询（drugNameLike，防抖 300ms，§4-P1-5）
- * ★2026-12-12 移除药房下拉筛选项：科室口径完全由顶栏「当前工作科室」自动驱动
- *   （deptcontext 解析 deptCode → pharmacyCode 注入列表 + 统计卡），页面不再提供
- *   手动覆盖入口；pharmacyCode 后端参数与 StatsCards 传参链路保留不动。
- *   如需恢复手动筛选，回滚本文件到上一版即可（services/org/dept.ts 不受影响）。
- * 其余后端已支持的筛选（keyword/drugCode/batchNumber/secondDeptCode/
- * isMedicineBox/expiry 区间，§2.2）恢复时往 Form 里加回 + 往 filterRef 写入即可
+ * 筛选：药品名称模糊查询（drugNameLike，防抖 300ms）；科室口径完全由顶栏
+ * 「当前工作科室」自动驱动（deptContext → pharmacyCode 注入列表 + 统计卡），无手动入口
  *
- * ★当前工作科室联动（deptcontext，后续页面照此模板接入）：
- * - 进页 + 顶栏切换科室 → 自动把该科室 deptCode 作为 pharmacyCode 过滤（列表 + 统计卡同步）
- * - 未选科室（管理员）→ 维持全量；科室无 deptCode → 提示（显示全部）
- * - 快照命中时 filterRef 首屏预填 → 首个请求即带过滤，免闪烁免重复请求
- * - 重置 → 回到「当前科室」默认口径（无手动覆盖入口，口径唯一来源 = 顶栏当前科室）
+ * ★2026-12-12 分页终版迁移（对齐用户管理页已验证模式，四页统一）：
+ * ① pagination={false} 拔掉 ProTable 内部分页状态机——页码唯一来源 = 自管 ref
+ *    （request 不读 params）；gotoPage = 分页唯一驱动入口（切条数回第 1 页）
+ * ② 通栏 TabPagination 钉白卡底边：共 N 组居左 + 条数切换 + 跳页
+ * ③ 末页删空自动回退（一次性重查，无循环）
+ * ④ TABLE_CHROME=52（藏 toolbar 后仅剩表头≈40~47+缓冲）；FillTable reservedHeight=52
+ *    对齐；⑲表体定高契约：tsx ResizeObserver 测高设 --ubody-h，
+ *    less .ant-table-body{min-height:var(--ubody-h)} 精确相等 → 分页条恒贴卡底
+ * ⑤ 筛选栏并入表格大卡 + 自画工具条行（藏 ProTable toolbar）——对齐用户管理形态
  *
- * ⚠️ TS 注意：FillTable 非泛型组件，透传给 ProTable 的回调拿不到上下文类型，
- * 参数必须显式注解（否则 TS7006）。已注解清单（新增回调同样处理）：
- * rowKey(r) / onRow(r) / onExpandedRowsChange(keys) / request(params) / showTotal(t)
- *
- * ⚠️ 列变更铁律：增删列或调列序，必须同步重算 GROUP_SPANS（见列定义末尾），
- * 元素个数 = 列数、合并区连续无缝隙——本次错位就是删列后未同步导致的
+ * ⚠️ TS：FillTable 非泛型，回调参数必须显式注解（rowKey/onRow/onExpandedRowsChange）
+ * ⚠️ 列变更铁律：增删列/调列序必须同步重算 GROUP_SPANS（元素个数 = 列数、合并区连续）
  */
-import { SearchOutlined } from '@ant-design/icons';
+import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { App, Button, Form, Input, Tag, Typography } from 'antd'; // ★移除 Select（唯一使用处 = 已删的药房下拉）
-import type { Key } from 'react';
+import { App, Button, Form, Input, Tag, Typography } from 'antd';
+import type { CSSProperties, Key } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
+import TabPagination from '@/components/TabPagination';
 import {
   type DrugStockGroupVO,
   type DrugStockListVO,
   type DrugStockPageQuery,
   getDrugStockPageGrouped,
 } from '@/services/inv/drugStock';
-// ★移除 listPharmacyOptions import（药房下拉已删；services/org/dept.ts 服务本身不动，其他页面照常使用）
 import {
   type CurDeptSnapshot,
   getCurDeptId,
@@ -69,21 +61,24 @@ import {
   renderMedicineBox,
   truncateText,
 } from './shared';
+import './index.less';
+
+/** 表头扣减常数（分页外移+藏 toolbar 后仅剩表头≈40~47+缓冲；
+ *  微调口诀：表底被裁→调大；表底与分页条见缝→调小） */
+const TABLE_CHROME = 52;
 
 // ==================== 筛选 ====================
-// ★移除 pharmacyCode：科室口径由 deptcontext 自动注入 filterRef，不再走表单
+// ★无 pharmacyCode：科室口径由 deptContext 自动注入 filterRef，不走表单
 interface FilterFormValues {
   drugName?: string;
 }
 
 // ==================== 行模型（纯结构转换，零聚合） ====================
-/** 组头节点：后端 GroupVO 原样 + 树形标记 */
 type GroupNode = DrugStockGroupVO & { isGroup: true };
-/** 批次子行：后端 ListVO 原样 + 树形标记 */
 type BatchNode = DrugStockListVO & { isGroup: false };
 type StockNode = GroupNode | BatchNode;
 
-/** 只加 isGroup 标记，不做任何聚合/排序（children 顺序由后端保证：批次号 '-' 在前 → id DESC） */
+/** 只加 isGroup 标记（children 顺序由后端保证：批次号 '-' 在前 → id DESC） */
 function toTreeData(groups: DrugStockGroupVO[]): StockNode[] {
   return groups.map((g) => ({
     ...g,
@@ -96,7 +91,6 @@ function toTreeData(groups: DrugStockGroupVO[]): StockNode[] {
 }
 
 // ==================== 列定义 ====================
-/** 组头汇总带（紧凑版）：规格/厂家截断防换行，悬停显示全文；第二行含包装换算率（无独立列，唯一出处） */
 function renderGroupBand(g: GroupNode) {
   return (
     <div style={{ lineHeight: '19px', fontSize: 13 }}>
@@ -119,14 +113,13 @@ function renderGroupBand(g: GroupNode) {
 
 function buildColumns(onDetail: (id: number) => void): ProColumns<StockNode>[] {
   const cols: ProColumns<StockNode>[] = [
-    // ⚠️ 唯一弹性列：不设 width，容器多余宽度全部落到这里（固定列已收紧，名称列通常能分到 250px+）
+    // ⚠️ 唯一弹性列：不设 width，容器多余宽度全部落到这里
     {
       title: '药品名称',
       dataIndex: 'drugName',
       width: 130,
       render: (_, r) => (r.isGroup ? renderGroupBand(r) : ''),
     },
-    // 子行名称/规格/厂家三字段后端恒 null（§2.3），不渲染
     { title: '规格', dataIndex: 'drugSpec', width: 100, render: () => '' },
     {
       title: '生产厂家',
@@ -138,7 +131,7 @@ function buildColumns(onDetail: (id: number) => void): ProColumns<StockNode>[] {
     {
       title: '批次号',
       dataIndex: 'batchNumber',
-      width: 120, // AB60303821（10 字符）不换行的最小宽度
+      width: 120,
       render: (_, r) =>
         r.isGroup ? <Tag>{r.batchCount} 批</Tag> : renderBatch(r.batchNumber),
     },
@@ -158,12 +151,10 @@ function buildColumns(onDetail: (id: number) => void): ProColumns<StockNode>[] {
         return renderExpiry(r.nearestExpiry);
       },
     },
-    // 数量列：组头 = 换算汇总「2盒7支」；子行 = 原始数量 + 基本单位「27支」
-    // ⚠️ 0 是合法在库值；基本/包装单位已并入数量显示，无独立列
     {
       title: '库存数量',
       dataIndex: 'currentInventory',
-      width: 110, // 「10盒8支」也能放下；右对齐保持数字右缘整齐
+      width: 110,
       align: 'right',
       render: (_, r) =>
         r.isGroup ? (
@@ -216,19 +207,15 @@ function buildColumns(onDetail: (id: number) => void): ProColumns<StockNode>[] {
     },
   ];
 
-  // 组头合并方案（必须连续，不能出现无覆盖的 0 格），与 cols 顺序一一对应，共 10 元素：
-  // [名称×3(含规格/厂家)][批次×2(含生产日期)][有效期×1][库存×1][药箱×2(含创建时间)][操作×1] = 10 列
-  // ⚠️ 增删列/调列序必须同步改这里（元素个数 = 列数），否则组头合并区整体错位
+  // 组头合并方案（必须连续无缝隙），与 cols 顺序一一对应，共 10 元素：
+  // [名称×3][批次×2][有效期×1][库存×1][药箱×2][操作×1]
+  // ⚠️ 增删列/调列序必须同步改这里（元素个数 = 列数）
   const GROUP_SPANS = [3, 0, 0, 2, 0, 1, 1, 2, 0, 1];
 
+  // 改后（组头合并保留；行/表头密度统一交 index.less 12px/10px）：
   cols.forEach((c, i) => {
-    // 行高压紧：antd 默认上下 padding 16px 是「行间距大」的根源，改为表头 10px / 数据行 6px
-    // （内联样式优先级高于 antd 样式表，不依赖 FillTable 是否透传 size）
-    c.onHeaderCell = () => ({ style: { padding: '10px 8px' } });
     c.onCell = (r: StockNode) =>
-      r.isGroup
-        ? { colSpan: GROUP_SPANS[i], style: { padding: '6px 8px' } }
-        : { style: { padding: '6px 8px' } };
+      r.isGroup ? { colSpan: GROUP_SPANS[i] } : undefined;
   });
 
   return cols;
@@ -243,29 +230,81 @@ export default function DrugStockPage() {
   // ★① 当前工作科室（响应式）：顶栏切换 → 本页自动重查
   const curDeptId = useCurDeptId();
 
-  // ★② 首屏快照（只取一次）：该科室曾解析过 → filterRef/stats 预填，
-  //     ProTable 首个请求即带 pharmacyCode，免「先全量再过滤」的闪烁与重复请求
+  // ★② 首屏快照（只取一次）：该科室曾解析过 → filterRef/stats 预填
   const [initialSnap] = useState<CurDeptSnapshot | null>(getCurDeptSnapshot);
 
-  /** 筛选快照：初始 = 当前科室默认；名称防抖/重置时更新 + reloadAndRest（回第 1 页） */
+  /** 筛选快照：初始 = 当前科室默认 */
   const filterRef = useRef<DrugStockPageQuery>(
     initialSnap?.deptCode ? { pharmacyCode: initialSnap.deptCode } : {},
   );
 
+  // ===== ★③ 自管分页（用户管理终版模式；ProTable 内部分页已停用） =====
+  // ref = request 闭包唯一页码来源；state = 通栏分页条显示值；切条数回第 1 页
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(10);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(10);
+  const [dataTotal, setDataTotal] = useState(0);
+
+  /** 分页唯一驱动入口：改 ref → 同步 state → reload（TabPagination onChange 直连） */
+  const gotoPage = useCallback((p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  }, []);
+
+  /** 重查助手；rest=true 回第 1 页（筛选/重置/科室切换用）——签名与调用点不变 */
+  const reloadTable = useCallback((rest = false) => {
+    if (rest) {
+      pageRef.current = 1;
+      setDataPage(1);
+    }
+    actionRef.current?.reload();
+  }, []);
+
+  // ===== ★⑲ 表体定高测量契约（用户管理同款） =====
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190; // 视口兜底（用户管理同款）
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, []);
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
+
   const [detailId, setDetailId] = useState<number | null>(null);
-  /** 组展开状态（受控，键 = groupKey）：新数据到达后默认全展开 */
+  /** 组展开状态（受控）：新数据到达后默认全展开 */
   const [expandedKeys, setExpandedKeys] = useState<Key[]>([]);
 
-  // ★③ 移除药房下拉数据源（listPharmacyOptions + pharmacyOptions/deptLoading）：
-  //     科室口径唯一来源 = 顶栏当前科室，页面不再提供手动选择入口
-
-  /** drugNameLike 防抖 300ms（§4-P1-5）；清空立即恢复全量 */
+  /** drugNameLike 防抖 300ms；清空立即恢复全量 */
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const applyNameFilter = (name: string) => {
     if (timerRef.current) clearTimeout(timerRef.current);
     const v = name.trim();
     filterRef.current = { ...filterRef.current, drugNameLike: v || undefined };
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
   const onNameChange = (v: string) => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -282,17 +321,14 @@ export default function DrugStockPage() {
     [],
   );
 
-  /** stats 口径只认 miId + pharmacyCode（§2.3）→ 科室口径变化必须联动统计卡重拉 */
+  /** stats 口径只认 miId + pharmacyCode → 科室口径变化必须联动统计卡重拉 */
   const [statsPharmacyCode, setStatsPharmacyCode] = useState<
     string | undefined
   >(initialSnap?.deptCode);
   /** 重置等场景即使 pharmacyCode 未变也要刷一次 stats */
   const [statsKey, setStatsKey] = useState(0);
 
-  /**
-   * ★④ 统一应用科室口径（filterRef + stats 两处同步；pharmacyCode 仅由 deptcontext 注入）
-   * code 未变化时跳过 reload（防首屏快照命中路径的重复请求）；force=true 强制刷
-   */
+  /** ★④ 统一应用科室口径（filterRef + stats 同步；code 未变跳过 reload；force 强制刷） */
   const applyPharmacy = useCallback(
     (code?: string, force = false) => {
       const prev = filterRef.current.pharmacyCode;
@@ -302,16 +338,12 @@ export default function DrugStockPage() {
         pharmacyCode: code || undefined,
       };
       setStatsPharmacyCode(code || undefined);
-      if (force || changed) actionRef.current?.reloadAndRest?.();
+      if (force || changed) reloadTable(true);
     },
-    [], // ★form.setFieldValue 已随下拉移除，依赖清空
+    [reloadTable],
   );
 
-  /**
-   * ★⑤ 当前科室 → 默认口径（进页/顶栏切换/重置共用）
-   * 快照命中 → 同步应用；未命中 → 解析科室树；
-   * 未选科室 = 全量；解析失败/科室无 deptCode = 清过滤回全量 + 提示（fail-open）
-   */
+  /** ★⑤ 当前科室 → 默认口径（进页/顶栏切换/重置共用；fail-open） */
   const syncSeqRef = useRef(0);
   const syncFromCurDept = useCallback(
     async (force = false) => {
@@ -323,7 +355,7 @@ export default function DrugStockPage() {
       }
       const deptId = getCurDeptId();
       if (deptId == null) {
-        applyPharmacy(undefined, force); // 管理员/未绑定 → 全量（现状口径）
+        applyPharmacy(undefined, force); // 管理员/未绑定 → 全量
         return;
       }
       const resolved = await resolveCurDept(deptId);
@@ -338,12 +370,10 @@ export default function DrugStockPage() {
     [applyPharmacy, message],
   );
 
-  // ★进页 + 顶栏切换科室（curDeptId 变化）→ 重算默认口径
+  // ★进页 + 顶栏切换科室 → 重算默认口径
   useEffect(() => {
     void syncFromCurDept();
   }, [curDeptId, syncFromCurDept]);
-
-  // ★⑥ 移除 onPharmacyChange（手动覆盖入口已随下拉删除）
 
   const columns = buildColumns(setDetailId);
 
@@ -357,7 +387,7 @@ export default function DrugStockPage() {
     form.resetFields();
     filterRef.current = {};
     setStatsKey((k) => k + 1);
-    // ★重置 = 回到「当前科室」默认口径（未选科室 → 全量）；force 跨过 changed 判断确保重查
+    // ★重置 = 回到「当前科室」默认口径（且回第 1 页）
     void syncFromCurDept(true);
   };
 
@@ -366,20 +396,24 @@ export default function DrugStockPage() {
       {/* 统计卡跟随科室口径：顶栏切科室/重置 → 按当前科室统计；未选科室 → 全院 */}
       <StatsCards pharmacyCode={statsPharmacyCode} refreshKey={statsKey} />
 
-      {/* ===== 筛选栏：药品名称模糊查询（防抖自动搜；回车/按钮立即搜） ===== */}
+      {/* ===== 大卡：筛选行 + 工具条行 + 表格填充区 + 通栏分页条（用户管理同构） ===== */}
       <div
         style={{
+          flex: 1,
+          minHeight: 0,
           background: '#fff',
           borderRadius: 8,
-          padding: '10px 16px',
-          flexShrink: 0,
+          padding: '10px 16px 8px',
+          display: 'flex',
+          flexDirection: 'column',
         }}
       >
-        {/* 不要给 Form 加 component={false} —— 会丢 ant-form-inline 包裹层导致竖排（历史坑） */}
+        {/* 筛选行：药品名称模糊查询（防抖自动搜；回车/按钮立即搜） */}
         <Form
           form={form}
           layout="inline"
           onFinish={() => applyNameFilter(form.getFieldValue('drugName') ?? '')}
+          style={{ flexShrink: 0, marginBottom: 8 }}
         >
           <Form.Item name="drugName" style={{ marginBottom: 0 }}>
             <Input
@@ -396,72 +430,97 @@ export default function DrugStockPage() {
             重置
           </Button>
         </Form>
-      </div>
 
-      {/* ===== 表格卡片：占满剩余高度，表体内部滚动，分页固定 ===== */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          background: '#fff',
-          borderRadius: 8,
-          padding: '2px 16px 4px',
-          display: 'flex',
-          flexDirection: 'column',
-        }}
-      >
-        <FillTable
-          pro
-          reservedHeight={160} // 底部被裁/留白过大时微调此值
-          headerTitle="库存查询"
-          // ⚠️ FillTable 无泛型，回调参数必须显式注解（TS7006）
-          rowKey={(r: StockNode) => (r.isGroup ? r.groupKey : String(r.id))}
-          actionRef={actionRef}
-          columns={columns}
-          search={false}
-          options={{ reload: true, density: false, setting: false }}
-          cardBordered={false}
-          scroll={{ x: 1100 }}
-          expandable={{
-            expandedRowKeys: expandedKeys,
-            // ⚠️ 同上：keys 显式注解
-            onExpandedRowsChange: (keys: Key[]) => setExpandedKeys([...keys]),
-          }}
-          onRow={(r: StockNode) => {
-            if (r.isGroup)
-              return {
-                onClick: () => toggleGroup(r.groupKey),
-                style: { cursor: 'pointer' },
-              };
-            // 批次行温和高亮：临期淡橙 / 过期淡红
-            const flag = expiryFlag(r.expiryDate);
-            if (flag === 'expired') return { style: { background: '#fff1f0' } };
-            if (flag === 'near') return { style: { background: '#fff7e6' } };
-            return {};
-          }}
-          request={async (params: { current?: number; pageSize?: number }) => {
-            try {
-              const res = await getDrugStockPageGrouped({
-                ...filterRef.current,
-                page: params.current ?? 1,
-                size: params.pageSize ?? 10,
-              });
-              setExpandedKeys(res.records.map((g) => g.groupKey)); // 翻页/搜索后默认全展开
-              return {
-                data: toTreeData(res.records),
-                total: res.total,
-                success: true,
-              };
-            } catch (e) {
-              message.error((e as Error).message); // 500 → toast（§4-P3-11）；401 由拦截器跳登录
-              return { data: [], total: 0, success: false };
-            }
-          }}
-          pagination={{
-            defaultPageSize: 10,
-            showSizeChanger: true,
-            showTotal: (t: number) => `共 ${t} 组`, // total = 组数（§4-P0-4），文案勿写「条批次」
-          }}
+        {/* 工具条行（自画标题 + 刷新；ProTable toolbar 已由 less 藏掉） */}
+        <div className="ds-toolbar">
+          <span className="ds-toolbar__title">库存查询</span>
+          <Button
+            type="text"
+            icon={<ReloadOutlined />}
+            title="刷新"
+            onClick={() => reloadTable()}
+          />
+        </div>
+
+        {/* ★⑲ 表格填充区：FillTable 钉满（less absolute）+ scroll.y 与 --ubody-h 精确相等 */}
+        <div
+          ref={tableFillRef}
+          className="ds-table-fill"
+          style={tableFillStyle}
+        >
+          <FillTable
+            pro
+            rowKey={(r: StockNode) => (r.isGroup ? r.groupKey : String(r.id))}
+            actionRef={actionRef}
+            columns={columns}
+            search={false}
+            options={false} // ★toolbar 整体藏掉（标题/刷新由上方工具条行承担）
+            cardBordered={false}
+            tableLayout="fixed"
+            reservedHeight={TABLE_CHROME} // ★与 TABLE_CHROME=52 对齐（源码确认：覆写 scroll.y=boxH-52）
+            scroll={{ x: 1100 }}
+            expandable={{
+              expandedRowKeys: expandedKeys,
+              onExpandedRowsChange: (keys: Key[]) => setExpandedKeys([...keys]),
+            }}
+            onRow={(r: StockNode) => {
+              if (r.isGroup)
+                return {
+                  onClick: () => toggleGroup(r.groupKey),
+                  style: { cursor: 'pointer' },
+                };
+              const flag = expiryFlag(r.expiryDate);
+              if (flag === 'expired')
+                return { style: { background: '#fff1f0' } };
+              if (flag === 'near') return { style: { background: '#fff7e6' } };
+              return {};
+            }}
+            pagination={false} // ★内置分页停用，页码唯一来源 = 自管 ref
+            request={async () => {
+              try {
+                const res = await getDrugStockPageGrouped({
+                  ...filterRef.current, // 含自动注入的 pharmacyCode（当前科室口径）
+                  page: pageRef.current, // ★页码唯一来源 = 自管 ref（不读 params）
+                  size: pageSizeRef.current,
+                });
+                const total = res.total ?? 0;
+                setDataTotal(total);
+                // 末页删空回退（科室切换致 total 变小时兜底）：一次性重查，无循环
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (res.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                setExpandedKeys((res.records ?? []).map((g) => g.groupKey));
+                return {
+                  data: toTreeData(res.records ?? []),
+                  total,
+                  success: true,
+                };
+              } catch (e) {
+                message.error((e as Error).message); // 500 → toast；401 由拦截器跳登录
+                setDataTotal(0);
+                return { data: [], total: 0, success: false };
+              }
+            }}
+          />
+        </div>
+
+        {/* 通栏分页条：共 N 组居左 + 条数切换 + 跳页；钉白卡底边（组级分页 → unit="组"） */}
+        <TabPagination
+          current={dataPage}
+          pageSize={dataPageSize}
+          total={dataTotal}
+          unit="组"
+          onChange={gotoPage}
         />
       </div>
 

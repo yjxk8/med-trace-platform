@@ -3,12 +3,14 @@
  * 三块：审计分页（组合筛选）+ 批次明细 Drawer + 麻精权限链路 Modal（三参数全必填，≤500）
  * 快照 before/afterSnapshot 以 Modal 内 pre 渲染（JSON 字符串，格式化失败显原文）
  * 反馈⑨/⑲：目标用户列直读后端读时填充的 targetName（含存量行；软删用户姓名照常返回，
- *           null 显 '-'；TargetUserCell 反查组件已删除）——若响应无该字段属后端侧
- *           未部署/命名漂移，见 targetNameOf 单点取值
- * 反馈⑨续：筛选条「操作人id」InputNumber → UserRemoteSelect（服务端模糊检索，
- *           operatorId 语义不变）；链路 Modal 用户选择同款
+ * null 显 '-'）——若响应无该字段属后端侧未部署/命名漂移，见 targetNameOf 单点取值
+ * 反馈⑨续：筛选条「操作人id」→ UserRemoteSelect（服务端模糊检索，operatorId 语义不变）
+ *
+ * ★2026-12-12 统一到「用户管理范式」终态（与 mi/mi-config/drugstock/txn 同构）：
+ * 分页终态迁移（自管 ref + 外置 TabPagination + 末页回退）+ ⑲表体定高（TABLE_CHROME=52）
+ * + 工具条行（标题 + 麻精权限链路 + 刷新，options={false}）；reloadAndRest → reloadTable(true)
  */
-
+import { ReloadOutlined } from '@ant-design/icons';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
   App,
@@ -23,9 +25,11 @@ import {
   Tooltip,
 } from 'antd';
 import type { Dayjs } from 'dayjs';
-import { useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
+import TabPagination from '@/components/TabPagination';
 import {
   AUDIT_ACTIONS,
   type AuditVO,
@@ -42,6 +46,9 @@ import {
 } from './shared';
 import UserRemoteSelect from './UserRemoteSelect';
 import './index.less';
+
+/** 表头扣减常数（分页外移+藏 toolbar 后仅剩表头≈47+缓冲；密度由 index.less 12px/10px 提供） */
+const TABLE_CHROME = 52;
 
 const FMT = 'YYYY-MM-DD HH:mm:ss';
 const fmtT = (d: Dayjs | null) => (d ? d.format(FMT) : undefined);
@@ -89,6 +96,59 @@ export default function AuditAuth() {
   const [chainLoading, setChainLoading] = useState(false);
   const [chainRows, setChainRows] = useState<NarcoticChainVO[]>([]);
 
+  // ===== ★分页终态（自管 ref；ProTable 内部分页已停用） =====
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(10);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(10);
+  const [dataTotal, setDataTotal] = useState(0);
+
+  const gotoPage = useCallback((p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    actionRef.current?.reload();
+  }, []);
+
+  const reloadTable = useCallback((rest = false) => {
+    if (rest) {
+      pageRef.current = 1;
+      setDataPage(1);
+    }
+    actionRef.current?.reload();
+  }, []);
+
+  // ===== ★⑲ 表体定高测量契约 =====
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190;
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, []);
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
+
   const doSearch = () => {
     filterRef.current = {
       batchId: batchId.trim() || undefined,
@@ -99,7 +159,7 @@ export default function AuditAuth() {
       startTime: range?.[0] ? fmtT(range[0]) : undefined,
       endTime: range?.[1] ? fmtT(range[1]) : undefined,
     };
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const doReset = () => {
@@ -110,7 +170,7 @@ export default function AuditAuth() {
     setNarcoticFlag(undefined);
     setRange(null);
     filterRef.current = {};
-    actionRef.current?.reloadAndRest?.();
+    reloadTable(true);
   };
 
   const openBatch = (id: string) => {
@@ -323,6 +383,7 @@ export default function AuditAuth() {
           flexDirection: 'column',
         }}
       >
+        {/* 筛选行（麻精权限链路按钮已移入下方工具条） */}
         <div
           style={{
             display: 'flex',
@@ -356,7 +417,7 @@ export default function AuditAuth() {
             value={action}
             onChange={(v) => setAction(v)}
           />
-          {/* 反馈⑨续：操作人筛选由手填 id → 服务端模糊检索（姓名/账号/拼音码），值仍为 operatorId */}
+          {/* 反馈⑨续：操作人筛选由手填 id → 服务端模糊检索，值仍为 operatorId */}
           <UserRemoteSelect
             style={{ width: 160 }}
             value={operatorId}
@@ -383,10 +444,14 @@ export default function AuditAuth() {
             查询
           </Button>
           <Button onClick={doReset}>重置</Button>
+        </div>
+
+        {/* 工具条行（自画标题 + 麻精权限链路 + 刷新；ProTable toolbar 已由 less 藏掉） */}
+        <div className="group-toolbar">
+          <span className="group-toolbar__title">授权审计日志</span>
           <Button
             type="primary"
             danger
-            style={{ marginLeft: 'auto' }}
             onClick={() => {
               setChainRows([]);
               setChainOpen(true);
@@ -394,42 +459,72 @@ export default function AuditAuth() {
           >
             麻精权限链路
           </Button>
+          <span className="group-toolbar__divider" />
+          <Button
+            type="text"
+            icon={<ReloadOutlined />}
+            title="刷新"
+            onClick={() => reloadTable()}
+          />
         </div>
-        <div className="group-table-fill">
+
+        {/* ★⑲ 表格填充区 */}
+        <div
+          ref={tableFillRef}
+          className="group-table-fill"
+          style={tableFillStyle}
+        >
           <FillTable
             pro
-            headerTitle="授权审计日志"
             rowKey={(r: AuditVO) => String(r.id)}
             actionRef={actionRef}
             columns={columns}
             search={false}
-            options={{ reload: true, density: false, setting: false }}
+            options={false}
             tableLayout="fixed"
-            pagination={{
-              pageSize: 10,
-              defaultPageSize: 10,
-              showSizeChanger: false,
-            }}
-            request={async (params: {
-              current?: number;
-              pageSize?: number;
-            }) => {
+            reservedHeight={TABLE_CHROME}
+            pagination={false}
+            request={async () => {
               try {
+                // 页码唯一来源 = 自管 ref（不读 params）
                 const res = await fetchAuditPage({
-                  page: params.current ?? 1,
-                  size: params.pageSize ?? 10,
+                  page: pageRef.current,
+                  size: pageSizeRef.current,
                   ...(filterRef.current as Parameters<
                     typeof fetchAuditPage
                   >[0]),
                 });
-                return { data: res.records, total: res.total, success: true };
+                const total = res.total ?? 0;
+                setDataTotal(total);
+                const lastPage = Math.max(
+                  1,
+                  Math.ceil(total / pageSizeRef.current),
+                );
+                if (
+                  (res.records ?? []).length === 0 &&
+                  pageRef.current > lastPage
+                ) {
+                  pageRef.current = lastPage;
+                  setDataPage(lastPage);
+                  actionRef.current?.reload();
+                  return { data: [], total, success: true };
+                }
+                return { data: res.records ?? [], total, success: true };
               } catch (e) {
                 message.error((e as Error).message);
+                setDataTotal(0);
                 return { data: [], total: 0, success: false };
               }
             }}
           />
         </div>
+
+        <TabPagination
+          current={dataPage}
+          pageSize={dataPageSize}
+          total={dataTotal}
+          onChange={gotoPage}
+        />
       </div>
 
       {/* 批次明细 */}

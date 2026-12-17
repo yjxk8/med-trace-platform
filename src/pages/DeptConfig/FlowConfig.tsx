@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import DeptSelect from '@/components/DeptSelect';
 import DraggableModal from '@/components/DraggableModal';
+import TabPagination from '@/components/TabPagination';
 import {
   type DeptConfigTreeNode,
   deleteFlowConfig,
@@ -34,7 +35,6 @@ import {
   TARGET_TYPE_OPTIONS,
   TARGET_TYPE_TEXT,
 } from './constants';
-import TabPagination from './TabPagination';
 import { useFillHeight } from './useFillHeight';
 import './index.less';
 
