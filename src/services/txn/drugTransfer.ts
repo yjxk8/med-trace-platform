@@ -1,12 +1,10 @@
 /**
  * 药品出入库 services —— /drug-transfer 7 端点（交接文档 §2.1，全部联调通过）
- * ⚠️ miId 租户铁律（§5.1-1）：后端所有入口必传，统一在本服务层注入
- *    （getMiId 取自租户上下文，现阶段=12；登录接入后自动切换，页面零改动）
+ * 机构范围由登录会话和 X-Org-Id 决定，前端不传 miId。
  * ⚠️ 业务错误 HTTP 500 + {code,message}（无 200 包裹层，§6.5-4）→ 拦截器统一 toast
  * ⚠️ 修改单据坑#2（items 三态）：null=不动明细 / 数组=全删全插 / []=清空，编辑页必须脏标记
  */
 import { bizRequest } from '@/services/auth';
-import { getMiId } from '@/services/tenant';
 import type { IPage } from '@/utils/types';
 
 /** 列表行（§6.3 DrugTransferHeadListVO，字段与后端一一对应） */
@@ -14,7 +12,7 @@ export type DrugTransferItem = {
   id: number;
   inoutNo: string;
   hisInoutNo?: string | null;
-  ioDirection?: string;
+  ioDirection?: number;
   ioType?: string | null; // 字典 YN0.2.14【值域待补充 §6.7-2】
   inPharmacyCode?: string | null;
   inPharmacyName?: string | null;
@@ -22,7 +20,7 @@ export type DrugTransferItem = {
   outPharmacyName?: string | null;
   deptCode?: string | null;
   deptName?: string | null;
-  isMedicineBox?: string; // ⚠️ 字符串 '1'/'0'，非 boolean（§7.5）
+  isMedicineBox?: number;
   medicineCabinetName?: string | null;
   operatorNo?: string;
   operatorName?: string;
@@ -30,8 +28,8 @@ export type DrugTransferItem = {
   checkName?: string | null;
   checkNo2?: string;
   checkName2?: string | null;
-  inoutStatus?: string; // '1' 保存（待确认）/ '2' 提交
-  printStatus?: string; // '1' 未打印 / '2' 已打印
+  inoutStatus?: number; // 1 保存 / 2 提交 / 3 已验收 / 4 已打印 / 9 作废
+  printStatus?: number; // 1 未打印 / 2 已打印
   printCount?: number;
   firstDrugName?: string | null;
   firstIoUnit?: string | null;
@@ -56,7 +54,7 @@ export type DrugTransferDetailItem = {
   productionDate?: string;
   factor?: number;
   retailFactor?: number;
-  phamFactoryName?: string;
+  pharmFactoryName?: string;
   prescriptionNos?: string; // 处方号，逗号分隔
   reqNos?: string; // 手术申请单号，逗号分隔
 };
@@ -92,14 +90,14 @@ export interface DrugTransferPageQuery {
   size?: number;
   inoutNo?: string;
   hisInoutNo?: string;
-  ioDirection?: string;
+  ioDirection?: number;
   ioType?: string;
   deptCode?: string; // 执行科室/小药箱编码（head.dept_code，§6.2）；若后端参数名不同改这一处即可
   inPharmacyCode?: string;
   outPharmacyCode?: string;
   operatorName?: string;
-  inoutStatus?: string;
-  printStatus?: string; // 后端仍支持；本次 UI 按需求移除筛选入口
+  inoutStatus?: number;
+  printStatus?: number; // 后端仍支持；本次 UI 按需求移除筛选入口
   beginTime?: string;
   endTime?: string;
 }
@@ -110,7 +108,7 @@ export async function pageDrugTransfer(
 ): Promise<IPage<DrugTransferItem>> {
   return bizRequest<IPage<DrugTransferItem>>('/api/drug-transfer/page', {
     method: 'GET',
-    params: { ...params, miId: getMiId() },
+    params,
   });
 }
 
@@ -118,7 +116,6 @@ export async function pageDrugTransfer(
 export async function getDrugTransferDetail(id: number): Promise<DrugTransferDetail> {
   return bizRequest<DrugTransferDetail>(`/api/drug-transfer/${id}`, {
     method: 'GET',
-    params: { miId: getMiId() },
   });
 }
 
@@ -128,7 +125,7 @@ export async function createDrugTransfer(
 ): Promise<{ id: number; message: string }> {
   return bizRequest<{ id: number; message: string }>('/api/drug-transfer', {
     method: 'POST',
-    data: { ...data, miId: getMiId() },
+    data,
   });
 }
 
@@ -138,7 +135,7 @@ export async function updateDrugTransfer(
 ): Promise<{ message: string }> {
   return bizRequest<{ message: string }>('/api/drug-transfer', {
     method: 'PUT',
-    data: { ...data, miId: getMiId() },
+    data,
   });
 }
 
@@ -146,7 +143,6 @@ export async function updateDrugTransfer(
 export async function markPrinted(id: number): Promise<{ message: string }> {
   return bizRequest<{ message: string }>(`/api/drug-transfer/${id}/print`, {
     method: 'PUT',
-    params: { miId: getMiId() },
   });
 }
 
@@ -159,15 +155,13 @@ export async function getTransferStats(): Promise<{
 }> {
   return bizRequest('/api/drug-transfer/stats', {
     method: 'GET',
-    params: { miId: getMiId() },
   });
 }
 
-/** 删除（头+明细物理删除，无回收站，坑#8）；调用方必须二次确认 */
+/** 逻辑删除头和明细；已生成追溯码时由后端拒绝 */
 export async function deleteDrugTransfer(id: number): Promise<{ message: string }> {
   return bizRequest<{ message: string }>(`/api/drug-transfer/${id}`, {
     method: 'DELETE',
-    params: { miId: getMiId() },
   });
 }
 

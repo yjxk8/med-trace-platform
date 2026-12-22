@@ -43,8 +43,12 @@ import {
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
 import { useEffect, useRef, useState } from 'react';
-import { createDrugTransfer } from '@/services/drugTransfer';
-import { dash, FlowCard, IO_TYPE_LABELS } from './shared';
+import {
+  createDrugTransfer,
+  type DrugTransferDetail,
+  updateDrugTransfer,
+} from '@/services/txn/drugTransfer';
+import { dash, FlowCard } from './shared';
 
 /** 药品联想候选（与服务端字典字段对齐；§6.7-#8 交付后由接口返回） */
 export interface DrugCandidate {
@@ -52,6 +56,7 @@ export interface DrugCandidate {
   drugName: string;
   spec?: string;
   ioUnit?: string;
+  quantity?: number | null;
   factor?: number;
   retailPrice?: number;
   batchNumber?: string;
@@ -66,6 +71,7 @@ interface DraftItem {
   spec?: string;
   count?: number | null;
   ioUnit?: string;
+  quantity?: number | null;
   factor?: number;
   retailPrice?: number;
   batchNumber?: string;
@@ -77,23 +83,24 @@ interface CreateDocDrawerProps {
   onClose: () => void;
   /** 创建成功回调（父级负责刷新列表与统计） */
   onCreated: () => void;
+  onUpdated?: () => void;
   /** 库房下拉：复用列表页已加载的 deptOptions（同源不重复请求） */
   deptOptions: { label: string; value: string }[];
+  /** 有值表示编辑已有单据 */
+  initial?: DrugTransferDetail | null;
   /** 药品联想数据源：支持同步数组（本地过滤）或异步 Promise（服务端检索）；缺省 → 手输 */
   searchDrugs?: (keyword: string) => Promise<DrugCandidate[]> | DrugCandidate[];
   /** 操作人默认值（当前登录人姓名） */
   operatorName?: string;
 }
 
-const IO_TYPE_OPTIONS = Object.entries(IO_TYPE_LABELS).map(
-  ([value, label]) => ({ value, label }),
-);
-
 export default function CreateDocDrawer({
   open,
   onClose,
   onCreated,
+  onUpdated,
   deptOptions,
+  initial,
   searchDrugs,
   operatorName,
 }: CreateDocDrawerProps) {
@@ -113,7 +120,7 @@ export default function CreateDocDrawer({
     new Map(),
   );
 
-  const direction = Form.useWatch('ioDirection', form) as string | undefined;
+  const direction = Form.useWatch('ioDirection', form) as number | undefined;
   const inCode = Form.useWatch('inPharmacyCode', form) as string | undefined;
   const outCode = Form.useWatch('outPharmacyCode', form) as string | undefined;
   const nameOf = (code?: string) =>
@@ -123,13 +130,38 @@ export default function CreateDocDrawer({
   useEffect(() => {
     if (!open) return;
     seqRef.current = 1;
-    setItems([{ key: nextKey() }]);
     setOptMap({});
     form.resetFields();
-    form.setFieldsValue({
-      ioDirection: '1',
-      ...(operatorName ? { operatorName } : {}),
-    });
+    if (initial) {
+      form.setFieldsValue({
+        ioDirection: initial.ioDirection ?? 1,
+        ioType: initial.ioType,
+        deptCode: initial.deptCode,
+        operatorName: initial.operatorName,
+        inPharmacyCode: initial.inPharmacyCode,
+        outPharmacyCode: initial.outPharmacyCode,
+      });
+      setItems(
+        (initial.details ?? []).map((item) => ({
+          key: nextKey(),
+          drugCode: item.drugCode,
+          drugName: item.drugName,
+          count: item.count,
+          ioUnit: item.ioUnit,
+          quantity: item.quantity,
+          factor: item.factor ?? 1,
+          retailPrice: item.retailPrice,
+          batchNumber: item.batchNumber,
+          expiryDate: item.expiryDate,
+        })),
+      );
+    } else {
+      setItems([{ key: nextKey(), factor: 1 }]);
+      form.setFieldsValue({
+        ioDirection: 1,
+        ...(operatorName ? { operatorName } : {}),
+      });
+    }
     return () => {
       timersRef.current.forEach((t) => {
         clearTimeout(t);
@@ -137,7 +169,7 @@ export default function CreateDocDrawer({
       timersRef.current.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [form, initial, open, operatorName]);
 
   const patchRow = (key: number, patch: Partial<DraftItem>) =>
     setItems((prev) =>
@@ -186,16 +218,24 @@ export default function CreateDocDrawer({
 
   /** 选中候选：自动带出规格/单位/系数/零售价/批次/效期（均可手改） */
   const handleDrugSelect = (key: number, o: DrugCandidate) =>
-    patchRow(key, {
-      drugCode: o.drugCode,
-      drugName: o.drugName,
-      spec: o.spec,
-      ioUnit: o.ioUnit,
-      factor: o.factor,
-      retailPrice: o.retailPrice,
-      ...(o.batchNumber ? { batchNumber: o.batchNumber } : {}),
-      ...(o.expiryDate ? { expiryDate: o.expiryDate } : {}),
-    });
+    setItems((prev) =>
+      prev.map((row) => {
+        if (row.key !== key) return row;
+        const factor = o.factor ?? 1;
+        return {
+          ...row,
+          drugCode: o.drugCode,
+          drugName: o.drugName,
+          spec: o.spec,
+          ioUnit: o.ioUnit,
+          factor,
+          quantity: row.count == null ? row.quantity : row.count * factor,
+          retailPrice: o.retailPrice,
+          ...(o.batchNumber ? { batchNumber: o.batchNumber } : {}),
+          ...(o.expiryDate ? { expiryDate: o.expiryDate } : {}),
+        };
+      }),
+    );
 
   /** 调拨反向录入时一键对调发/收方 */
   const swapParties = () => {
@@ -236,10 +276,36 @@ export default function CreateDocDrawer({
       message.warning('发货方与收货方不能相同');
       return;
     }
+    const ioType = String(head.ioType ?? '').trim();
+    if (!ioType) {
+      message.warning('请填写出入库类型编码');
+      return;
+    }
+    if (
+      (head.ioDirection === 1 && !ioType.startsWith('1')) ||
+      (head.ioDirection === 0 && !ioType.startsWith('2'))
+    ) {
+      message.warning('出入库类型编码与单据方向不一致');
+      return;
+    }
+    const invalidIdentity = filledRows.find((r) => !r.drugCode);
+    if (invalidIdentity) {
+      message.warning('请选择药品字典中的药品');
+      return;
+    }
+    const missingBatchOrExpiry = filledRows.find(
+      (r) => !(r.batchNumber ?? '').trim() || !r.expiryDate,
+    );
+    if (missingBatchOrExpiry) {
+      message.warning(
+        `「${(missingBatchOrExpiry.drugName ?? '未命名药品').trim()}」请填写批次号和有效期`,
+      );
+      return;
+    }
 
     setSubmitting(true);
     try {
-      await createDrugTransfer({
+      const payload = {
         ...head,
         operatorName: String(head.operatorName ?? '').trim() || undefined,
         // 坑#5：明细不传 inoutNo/miId（服务端强制填充）；key 等前端辅助字段不透传
@@ -249,17 +315,25 @@ export default function CreateDocDrawer({
           drugName: (r.drugName ?? '').trim(),
           count: r.count as number,
           ioUnit: r.ioUnit,
-          factor: r.factor,
+          quantity: r.quantity ?? (r.count as number) * (r.factor ?? 1),
+          factor: r.factor ?? 1,
           batchNumber: r.batchNumber,
           expiryDate: r.expiryDate,
           retailPrice: r.retailPrice,
         })),
-      });
-      message.success('创建成功');
-      onCreated();
+      };
+      if (initial?.id) {
+        await updateDrugTransfer({ ...payload, id: initial.id });
+        message.success('修改成功');
+        onUpdated?.();
+      } else {
+        await createDrugTransfer(payload);
+        message.success('创建成功');
+        onCreated();
+      }
       onClose();
-    } catch (e) {
-      message.error((e as Error).message);
+    } catch {
+      // 请求拦截器已统一提示。
     } finally {
       setSubmitting(false);
     }
@@ -267,7 +341,15 @@ export default function CreateDocDrawer({
 
   return (
     <Drawer
-      title={direction === '0' ? '新建出库单' : '新建入库单'}
+      title={
+        initial
+          ? direction === 0
+            ? '编辑出库单'
+            : '编辑入库单'
+          : direction === 0
+            ? '新建出库单'
+            : '新建入库单'
+      }
       width={920}
       open={open}
       onClose={onClose}
@@ -286,7 +368,7 @@ export default function CreateDocDrawer({
           <Space>
             <Button onClick={onClose}>取消</Button>
             <Button type="primary" loading={submitting} onClick={handleSubmit}>
-              确认创建
+              {initial ? '确认修改' : '确认创建'}
             </Button>
           </Space>
         </div>
@@ -304,24 +386,23 @@ export default function CreateDocDrawer({
               <Segmented
                 block
                 options={[
-                  { label: '入库', value: '1' },
-                  { label: '出库', value: '0' },
+                  { label: '入库', value: 1 },
+                  { label: '出库', value: 0 },
                 ]}
               />
             </Form.Item>
           </Col>
-          {/* ioType 字典（YN0.2.14）交付后此字段自动出现，与列表/详情同源 */}
-          {IO_TYPE_OPTIONS.length > 0 && (
-            <Col flex="1 1 0">
-              <Form.Item name="ioType" label="单据类型">
-                <Select
-                  placeholder="请选择"
-                  allowClear
-                  options={IO_TYPE_OPTIONS}
-                />
-              </Form.Item>
-            </Col>
-          )}
+          <Col flex="1 1 0">
+            <Form.Item
+              name="ioType"
+              label="出入库类型编码"
+              rules={[{ required: true, message: '请填写出入库类型编码' }]}
+            >
+              <Input
+                placeholder={direction === 0 ? '例如 2006' : '例如 1001'}
+              />
+            </Form.Item>
+          </Col>
           <Col flex="1 1 0">
             <Form.Item name="deptCode" label="执行科室">
               <Select
@@ -516,7 +597,47 @@ export default function CreateDocDrawer({
                 precision={0}
                 placeholder="0"
                 value={r.count ?? undefined}
-                onChange={(v) => patchRow(r.key, { count: v })}
+                onChange={(v) =>
+                  patchRow(r.key, {
+                    count: v,
+                    quantity: v == null ? v : v * (r.factor ?? 1),
+                  })
+                }
+              />
+            ),
+          },
+          {
+            title: '系数',
+            dataIndex: 'factor',
+            width: 82,
+            align: 'right',
+            render: (_: unknown, r: DraftItem) => (
+              <InputNumber
+                style={{ width: '100%' }}
+                min={1}
+                precision={0}
+                value={r.factor ?? 1}
+                onChange={(v) =>
+                  patchRow(r.key, {
+                    factor: v ?? 1,
+                    quantity: r.count == null ? r.quantity : r.count * (v ?? 1),
+                  })
+                }
+              />
+            ),
+          },
+          {
+            title: '基本数量',
+            dataIndex: 'quantity',
+            width: 100,
+            align: 'right',
+            render: (_: unknown, r: DraftItem) => (
+              <InputNumber
+                style={{ width: '100%' }}
+                min={0}
+                precision={0}
+                value={r.quantity ?? undefined}
+                disabled
               />
             ),
           },

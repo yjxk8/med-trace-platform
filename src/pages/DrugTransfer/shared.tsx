@@ -26,35 +26,38 @@ export {
 };
 
 /** 方向：入库=蓝 / 出库=橙（与状态色系分离，避免旧版「方向状态全绿」的混淆） */
-export function renderDirection(v?: string | null) {
-  if (v === '1') return <Tag color="blue">入库</Tag>;
-  if (v === '0') return <Tag color="orange">出库</Tag>;
-  return dash(v);
+export function renderDirection(v?: number | null) {
+  if (Number(v) === 1) return <Tag color="blue">入库</Tag>;
+  if (Number(v) === 0) return <Tag color="orange">出库</Tag>;
+  return dash(v == null ? v : String(v));
 }
 
 /** 单据状态：'1' 保存→待确认（橙）；'2' 提交→已提交（绿）。不渲染「已入库/已出库」——那是方向语义 */
-export function renderDocStatus(v?: string | null) {
-  if (v === '1') return <Tag color="orange">待确认</Tag>;
-  if (v === '2') return <Tag color="green">已提交</Tag>;
-  return dash(v);
+export function renderDocStatus(v?: number | null) {
+  if (Number(v) === 1) return <Tag color="orange">暂存</Tag>;
+  if (Number(v) === 2) return <Tag color="green">待验收</Tag>;
+  if (Number(v) === 3) return <Tag color="green">已验收</Tag>;
+  if (Number(v) === 4) return <Tag color="blue">已打印</Tag>;
+  if (Number(v) === 9) return <Tag color="red">已作废</Tag>;
+  return dash(v == null ? v : String(v));
 }
 
 /** 打印徽标：'2' → 已打印×N（printCount 后端累加，坑#7 打印后须刷新才可见） */
 export function renderPrintBadge(
-  printStatus?: string | null,
+  printStatus?: number | null,
   printCount?: number | null,
 ) {
-  if (printStatus !== '2') return null;
+  if (Number(printStatus) !== 2) return null;
   return <Tag>已打印{printCount ? ` ×${printCount}` : ''}</Tag>;
 }
 
 /** 库房流向单元格：按方向显示对应库房，悬停显双方全名 */
 export function renderCounterparty(
-  ioDirection: string | undefined,
+  ioDirection: number | undefined,
   inName?: string | null,
   outName?: string | null,
 ) {
-  const isIn = ioDirection === '1';
+  const isIn = ioDirection === 1;
   const name = isIn ? inName : outName;
   return (
     <Tooltip title={`收 ${dash(inName)} · 发 ${dash(outName)}`}>
@@ -95,6 +98,10 @@ export function renderExtendOperation(v?: string | null) {
 
 /** 出入库类型字典 YN0.2.14 —— ⚠️ 值域待后端补充（§6.7-2）。填充后：列表类型列/详情/新建「单据类型」字段自动出中文 */
 export const IO_TYPE_LABELS: Record<string, string> = {};
+export const DIRECTIONS = [
+  { label: '入库', value: 1 },
+  { label: '出库', value: 0 },
+];
 
 /**
  * 流向对照卡：左=出库方（发货）→ 右=入库方（收货）
@@ -188,4 +195,16 @@ export function FlowCard({
       </div>
     </div>
   );
+}
+
+export const renderStatus = renderDocStatus;
+
+export function renderFlowCard({
+  outPharmacyName,
+  inPharmacyName,
+}: {
+  outPharmacyName?: string | null;
+  inPharmacyName?: string | null;
+}) {
+  return <FlowCard outName={outPharmacyName} inName={inPharmacyName} />;
 }
