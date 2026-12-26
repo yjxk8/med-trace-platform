@@ -1,6 +1,6 @@
 /**
  * 出入库模块共享渲染：通用函数复用 drugStock 模块沉淀（单一来源，勿复制）
- * 本模块新增：方向/状态/打印徽标渲染（出入库特有语义）
+ * 本模块新增：方向/状态/打印徽标渲染、YN0.2.14 字典常量与兜底对照表
  */
 import { DoubleRightOutlined } from '@ant-design/icons';
 import { Tag, Tooltip } from 'antd';
@@ -25,14 +25,61 @@ export {
   truncateText,
 };
 
-/** 方向：入库=蓝 / 出库=橙（与状态色系分离，避免旧版「方向状态全绿」的混淆） */
+/** 出入库类型字典编码（对齐药品模块 dictCodes.ts，走公共层/Redis 缓存） */
+export const IO_TYPE_DICT_CODE = 'YN0.2.14';
+
+/** 出入库类型兜底对照表（Redis 未命中/降级时使用；业务表只存 value/code） */
+export const IO_TYPE_LABELS: Record<string, string> = {
+  '1001': '购买入库',
+  '1002': '返库入库',
+  '1003': '跨院调拨入',
+  '1004': '正常入库',
+  '1005': '处方退药',
+  '1006': '调拨入库',
+  '1007': '科研退库',
+  '1008': '三级备用退',
+  '1009': '领药入库',
+  '1010': '备用入库',
+  '1011': '还药入库',
+  '1012': '药箱入库',
+  '1013': '撤销入库',
+  '2001': '退货出库',
+  '2002': '发放出库',
+  '2003': '跨院调拨出',
+  '2004': '破损出库',
+  '2005': '药房退库',
+  '2006': '处方出库',
+  '2007': '调拨出库',
+  '2008': '科研出库',
+  '2009': '三级备用出',
+  '2010': '撤销备用',
+  '2011': '领药退库',
+  '2012': '取药出库',
+  '2013': '药箱出库',
+  '2014': '药箱撤销',
+  '2015': '药箱取药',
+};
+
+export interface IoTypeOption {
+  label: string;
+  value: string;
+}
+
+export const IO_TYPE_FALLBACK_OPTIONS: IoTypeOption[] = Object.entries(
+  IO_TYPE_LABELS,
+).map(([value, label]) => ({
+  value,
+  label: `${label} (${value})`,
+}));
+
+/** 方向：入库=蓝 / 出库=橙 */
 export function renderDirection(v?: number | null) {
   if (Number(v) === 1) return <Tag color="blue">入库</Tag>;
   if (Number(v) === 0) return <Tag color="orange">出库</Tag>;
   return dash(v == null ? v : String(v));
 }
 
-/** 单据状态：'1' 保存→待确认（橙）；'2' 提交→已提交（绿）。不渲染「已入库/已出库」——那是方向语义 */
+/** 单据状态 */
 export function renderDocStatus(v?: number | null) {
   if (Number(v) === 1) return <Tag color="orange">暂存</Tag>;
   if (Number(v) === 2) return <Tag color="green">待验收</Tag>;
@@ -42,7 +89,7 @@ export function renderDocStatus(v?: number | null) {
   return dash(v == null ? v : String(v));
 }
 
-/** 打印徽标：'2' → 已打印×N（printCount 后端累加，坑#7 打印后须刷新才可见） */
+/** 打印徽标 */
 export function renderPrintBadge(
   printStatus?: number | null,
   printCount?: number | null,
@@ -51,7 +98,7 @@ export function renderPrintBadge(
   return <Tag>已打印{printCount ? ` ×${printCount}` : ''}</Tag>;
 }
 
-/** 库房流向单元格：按方向显示对应库房，悬停显双方全名 */
+/** 库房流向单元格 */
 export function renderCounterparty(
   ioDirection: number | undefined,
   inName?: string | null,
@@ -65,14 +112,15 @@ export function renderCounterparty(
     </Tooltip>
   );
 }
-/** HIS 扩展单-单据状态：'0' 待办（橙）/ '1' 已办（绿） */
+
+/** HIS 扩展单-单据状态 */
 export function renderExtendStatus(v?: string | null) {
   if (v === '0') return <Tag color="orange">待办</Tag>;
   if (v === '1') return <Tag color="green">已办</Tag>;
   return dash(v);
 }
 
-/** HIS 扩展单-验收状态（坑#12：数字枚举，勿与中文 operationType 混淆） */
+/** HIS 扩展单-验收状态 */
 export function renderCheckStatus(v?: number | null) {
   const map: Record<number, { label: string; color: string }> = {
     0: { label: '待处理', color: 'orange' },
@@ -88,16 +136,13 @@ export function renderCheckStatus(v?: number | null) {
   );
 }
 
-/** HIS 扩展单-方向（中文枚举，坑#12）：与本地单 renderDirection（'1'/'0'）值域不同，勿混用 */
+/** HIS 扩展单-方向 */
 export function renderExtendOperation(v?: string | null) {
   if (v === '入库') return <Tag color="blue">入库</Tag>;
   if (v === '出库') return <Tag color="orange">出库</Tag>;
   return dash(v);
 }
-// ==================== 新建单据共享件（自 index.tsx 下沉） ====================
 
-/** 出入库类型字典 YN0.2.14 —— ⚠️ 值域待后端补充（§6.7-2）。填充后：列表类型列/详情/新建「单据类型」字段自动出中文 */
-export const IO_TYPE_LABELS: Record<string, string> = {};
 export const DIRECTIONS = [
   { label: '入库', value: 1 },
   { label: '出库', value: 0 },
@@ -105,8 +150,6 @@ export const DIRECTIONS = [
 
 /**
  * 流向对照卡：左=出库方（发货）→ 右=入库方（收货）
- * 药品物理流向与单据方向无关，固定左出右入，一眼看清「从哪里出库、到哪里入库」
- * （详情抽屉 / 新建单据两处复用）
  */
 export function FlowCard({
   outName,

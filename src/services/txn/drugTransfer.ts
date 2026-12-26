@@ -80,6 +80,7 @@ export type DrugIoExtendBrief = {
 };
 
 export type DrugTransferDetail = DrugTransferItem & {
+  supplierName?: string | null;
   details?: DrugTransferDetailItem[];
   hisExt?: DrugIoExtendBrief[]; // 按 hisInoutNo 反查扩展单（正向集成 D 组）
 };
@@ -100,6 +101,10 @@ export interface DrugTransferPageQuery {
   printStatus?: number; // 后端仍支持；本次 UI 按需求移除筛选入口
   beginTime?: string;
   endTime?: string;
+}
+
+export interface DrugTransferStatsQuery {
+  deptCode?: string;
 }
 
 /** 分页查询（平铺 IPage，total=单据数，§7.6-3） */
@@ -139,6 +144,36 @@ export async function updateDrugTransfer(
   });
 }
 
+export async function submitDrugTransfer(
+  id: number,
+  operateChannel: 'PC' | 'PDA' = 'PC',
+): Promise<{ message: string }> {
+  return bizRequest(`/api/drug-transfer/${id}/submit`, {
+    method: 'POST',
+    data: { operateChannel },
+  });
+}
+
+export async function confirmOutboundTransfer(
+  id: number,
+  operateChannel: 'PC' | 'PDA' = 'PC',
+): Promise<{ message: string }> {
+  return bizRequest(`/api/drug-transfer/${id}/confirm`, {
+    method: 'POST',
+    data: { operateChannel },
+  });
+}
+
+export async function cancelDrugTransfer(
+  id: number,
+  operateChannel: 'PC' | 'PDA' = 'PC',
+): Promise<{ message: string }> {
+  return bizRequest(`/api/drug-transfer/${id}/cancel`, {
+    method: 'POST',
+    data: { operateChannel },
+  });
+}
+
 /** 标记打印（print_count+1 非覆盖）；成功后调用方必须刷新列表（坑#7） */
 export async function markPrinted(id: number): Promise<{ message: string }> {
   return bizRequest<{ message: string }>(`/api/drug-transfer/${id}/print`, {
@@ -146,8 +181,10 @@ export async function markPrinted(id: number): Promise<{ message: string }> {
   });
 }
 
-/** 首页统计（miId 必传——原页面漏传导致 stats 恒 500，已在服务层修复） */
-export async function getTransferStats(): Promise<{
+/** 首页统计（支持按 deptCode 过滤） */
+export async function getTransferStats(
+  params?: DrugTransferStatsQuery,
+): Promise<{
   todayIn: number;
   todayOut: number;
   pending: number;
@@ -155,6 +192,7 @@ export async function getTransferStats(): Promise<{
 }> {
   return bizRequest('/api/drug-transfer/stats', {
     method: 'GET',
+    params,
   });
 }
 
@@ -164,4 +202,3 @@ export async function deleteDrugTransfer(id: number): Promise<{ message: string 
     method: 'DELETE',
   });
 }
-

@@ -1,48 +1,44 @@
 /**
  * 药品出入库 —— 单据列表页
- * 数据源：GET /api/drug-transfer/page、/stats、/{id}
- *          PUT /api/drug-transfer、/{id}/print；DELETE /api/drug-transfer/{id}
- *
- * ⚠️ 租户铁律（§5.1-1）：miId 由服务层注入，页面不出现 miId 传参
- * ⚠️ 业务错误 HTTP 500 + {code,message}（§6.5-4），拦截器统一 toast → catch 内不再 message.error
- * ⚠️ 删除是物理删除、无回收站（坑#8）→ 二次确认文案必须保留"不可恢复"
- * ⚠️ 已提交单据（inoutStatus='2'）不可编辑（PUT 返回 40004）→ 按钮置灰
  */
 import {
   DeleteOutlined,
   EditOutlined,
   EyeOutlined,
-  FileAddOutlined,
+  PlusOutlined,
   PrinterOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
+import { useModel } from '@umijs/max';
 import {
   Alert,
   App,
   Button,
-  Card,
-  Col,
   Descriptions,
   Divider,
   Drawer,
-  Flex,
+  Empty,
   Input,
+  Modal,
+  Pagination,
   Popconfirm,
-  Row,
   Select,
   Space,
   Table,
-  Tooltip,
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { CSSProperties, Key, MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import FillTable from '@/components/FillTable';
 import PageFill from '@/components/PageFill';
-import TabPagination from '@/components/TabPagination';
+import { useDict } from '@/hooks/useDict';
 import { getDrugOptions } from '@/services/drugInfos';
-import { listPharmacyOptions } from '@/services/org/dept';
+import {
+  listTransferDeptOptions,
+  type TransferDeptOption,
+} from '@/services/org/dept';
 import {
   type DrugTransferDetail,
   type DrugTransferDetailItem,
@@ -50,7 +46,6 @@ import {
   type DrugTransferPageQuery,
   deleteDrugTransfer,
   getDrugTransferDetail,
-  getTransferStats,
   markPrinted,
   pageDrugTransfer,
 } from '@/services/txn/drugTransfer';
@@ -60,23 +55,22 @@ import {
   useCurDeptId,
 } from '@/utils/deptContext';
 import CreateDocDrawer from './CreateDoc';
-import styles from './index.less';
+import StatsCards from './StatsCards';
 import {
   DIRECTIONS,
+  IO_TYPE_DICT_CODE,
+  IO_TYPE_LABELS,
+  renderCheckStatus,
   renderDirection,
+  renderExtendOperation,
   renderFlowCard,
   renderPrintBadge,
   renderStatus,
 } from './shared';
 import TracePanel from './TracePanel';
+import './index.less';
 
-/** 统计 VO（⚠️ 字段名以后端 StatsVO 实际返回为准） */
-interface StatsVO {
-  todayIn?: number;
-  todayOut?: number;
-  pending?: number;
-  monthCount?: number;
-}
+const TABLE_CHROME = 52;
 
 interface FilterState {
   inoutNo?: string;
@@ -86,40 +80,86 @@ interface FilterState {
   printStatus?: number;
 }
 
-/** HIS 扩展单 checkStatus：数字 0/1/2/3（⚠️ 与 operationType 的中文枚举不同源，坑#12） */
 export default function DrugTransferPage() {
   const { message } = App.useApp();
+  const { initialState } = useModel('@@initialState');
+  const state = initialState as any;
+  const currentUser = state?.login?.user ?? state?.currentUser ?? null;
+
+  /* ==================== 字典翻译（YN0.2.14，走公共层/Redis 缓存） ==================== */
+  const { batchTranslate } = useDict();
+  const [ioTypeDictMap, setIoTypeDictMap] = useState<Record<string, string>>(
+    {},
+  );
+  useEffect(() => {
+    batchTranslate(IO_TYPE_DICT_CODE)
+      .then((res) => {
+        if (res && Object.keys(res).length > 0) {
+          setIoTypeDictMap(res);
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const mergedIoTypeLabels = useMemo(
+    () => ({ ...IO_TYPE_LABELS, ...ioTypeDictMap }),
+    [ioTypeDictMap],
+  );
+
+  const ioTypeFilterOptions = useMemo(
+    () =>
+      Object.entries(mergedIoTypeLabels)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([value, label]) => ({
+          value,
+          label: `${label} (${value})`,
+        })),
+    [mergedIoTypeLabels],
+  );
 
   /* ==================== 抽屉 / 详情 ==================== */
   const [createOpen, setCreateOpen] = useState(false);
-  /** ★有值 = 编辑模式（复用 CreateDocDrawer） */
   const [editing, setEditing] = useState<DrugTransferDetail | null>(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detail, setDetail] = useState<DrugTransferDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  /* ==================== 筛选 / 分页 ==================== */
+  /* ==================== 筛选 ==================== */
   const [filters, setFilters] = useState<FilterState>({});
-  const [applied, setApplied] = useState<FilterState>({});
-  const [page, setPage] = useState(1);
-  const [size, setSize] = useState(20);
+  const filterRef = useRef<FilterState>({});
 
-  /* ==================== 列表 / 统计 ==================== */
+  /* ==================== 统计卡刷新 ==================== */
+  const [statsKey, setStatsKey] = useState(0);
+
+  /* ==================== 自管分页 ==================== */
+  const pageRef = useRef(1);
+  const pageSizeRef = useRef(20);
+  const [dataPage, setDataPage] = useState(1);
+  const [dataPageSize, setDataPageSize] = useState(20);
+  const [dataTotal, setDataTotal] = useState(0);
+
+  /* ==================== 列表 / 展开 ==================== */
   const [list, setList] = useState<DrugTransferItem[]>([]);
-  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [stats, setStats] = useState<StatsVO>({});
-  const [expandedRowKeys, setExpandedRowKeys] = useState<readonly React.Key[]>(
-    [],
-  );
+  const [expandedRowKeys, setExpandedRowKeys] = useState<readonly Key[]>([]);
   const [expandedDetails, setExpandedDetails] = useState<
     Record<number, DrugTransferDetailItem[]>
   >({});
 
-  /* ==================== 下拉数据 ==================== */
-  const [deptOptions, setDeptOptions] = useState<
-    { label: string; value: string }[]
+  /* ==================== 行选择（Key[] 与 rowKey="id" 保持同类型） ==================== */
+  const [selectedKeys, setSelectedKeys] = useState<Key[]>([]);
+  const [selectedRows, setSelectedRows] = useState<DrugTransferItem[]>([]);
+  const clearSelection = () => {
+    setSelectedKeys([]);
+    setSelectedRows([]);
+  };
+  const selectedOne = selectedRows.length === 1 ? selectedRows[0] : undefined;
+
+  /* ==================== 下拉数据 / 机构数据域 ==================== */
+  const [transferDeptOptions, setTransferDeptOptions] = useState<
+    TransferDeptOption[]
   >([]);
   const [scopeDeptCode, setScopeDeptCode] = useState<string | null>(
     () => getCurDeptSnapshot()?.deptCode ?? null,
@@ -127,12 +167,61 @@ export default function DrugTransferPage() {
   const [scopeReady, setScopeReady] = useState(false);
   const [scopeFailed, setScopeFailed] = useState(false);
   const curDeptId = useCurDeptId();
+  const currentDept = useMemo<TransferDeptOption | null>(() => {
+    const matched = transferDeptOptions.find(
+      (dept) => dept.deptId === curDeptId,
+    );
+    if (matched) return matched;
 
+    const snapshot = getCurDeptSnapshot(curDeptId ?? undefined);
+    const deptCode = scopeDeptCode ?? snapshot?.deptCode;
+    if (!deptCode) return null;
+    return {
+      label: snapshot?.deptName
+        ? `${snapshot.deptName}（${deptCode}）`
+        : deptCode,
+      value: deptCode,
+      deptCode,
+      deptId: curDeptId ?? 0,
+      deptName: snapshot?.deptName ?? deptCode,
+      deptType: 0,
+    };
+  }, [curDeptId, scopeDeptCode, transferDeptOptions]);
+
+  /* ==================== 表体定高测量 ==================== */
+  const [tableBodyHeight, setTableBodyHeight] = useState(360);
+  const tableFillRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = tableFillRef.current;
+    if (!el) return;
+    const calc = () => {
+      const byParent = el.clientHeight - TABLE_CHROME;
+      const byViewport = window.innerHeight - 190;
+      setTableBodyHeight(Math.max(200, Math.min(byParent, byViewport)));
+    };
+    calc();
+    const ro = new ResizeObserver(calc);
+    ro.observe(el);
+    window.addEventListener('resize', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', calc);
+    };
+  }, []);
+
+  const tableFillStyle = {
+    flex: 1,
+    minHeight: 0,
+    height: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+    '--ubody-h': `${tableBodyHeight}px`,
+  } as CSSProperties;
+
+  /* ==================== 药品联想 ==================== */
   const searchDrugs = useCallback(async (keyword: string) => {
-    const options = await getDrugOptions({
-      keyword,
-      limit: 20,
-    });
+    const options = await getDrugOptions({ keyword, limit: 20 });
     return options.map((item) => ({
       drugCode: item.phamCode,
       drugName: item.phamName,
@@ -144,55 +233,48 @@ export default function DrugTransferPage() {
   }, []);
 
   /* ==================== 数据加载 ==================== */
-
-  /** 列表：服务层注入 miId */
   const load = useCallback(async () => {
+    clearSelection();
     if (scopeFailed) {
       setList([]);
-      setTotal(0);
+      setDataTotal(0);
       return;
     }
     setLoading(true);
     try {
       const res = await pageDrugTransfer({
-        ...(applied as DrugTransferPageQuery),
+        ...(filterRef.current as DrugTransferPageQuery),
         ...(scopeDeptCode ? { deptCode: scopeDeptCode } : {}),
-        page,
-        size,
+        page: pageRef.current,
+        size: pageSizeRef.current,
       });
-      setList(res?.records ?? []);
-      setTotal(res?.total ?? 0);
+      const records = res?.records ?? [];
+      const total = res?.total ?? 0;
+      setDataTotal(total);
+
+      const lastPage = Math.max(1, Math.ceil(total / pageSizeRef.current));
+      if (records.length === 0 && pageRef.current > lastPage) {
+        pageRef.current = lastPage;
+        setDataPage(lastPage);
+        void load();
+        return;
+      }
+      setList(records);
     } catch {
-      // 拦截器已统一 toast，此处仅清空展示
       setList([]);
-      setTotal(0);
+      setDataTotal(0);
     } finally {
       setLoading(false);
     }
-  }, [applied, page, scopeDeptCode, scopeFailed, size]);
+  }, [scopeDeptCode, scopeFailed]);
 
-  /** 统计卡 */
-  const loadStats = useCallback(async () => {
-    try {
-      const s = await getTransferStats();
-      setStats(s ?? {});
-    } catch {
-      setStats({});
-    }
-  }, []);
-
-  /** 科室 / 药房下拉：一次请求，两处复用（入库科室即药房，deptCode = inPharmacyCode） */
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        const list = await listPharmacyOptions();
+        const list = await listTransferDeptOptions();
         if (!alive) return;
-        const opts = (list ?? []).map((it: any) => ({
-          label: it.deptName ?? it.label,
-          value: it.deptCode ?? it.value,
-        }));
-        setDeptOptions(opts);
+        setTransferDeptOptions(list ?? []);
       } catch {
         /* 拦截器已提示 */
       }
@@ -238,24 +320,34 @@ export default function DrugTransferPage() {
     if (scopeReady) void load();
   }, [load, scopeReady]);
 
-  useEffect(() => {
-    void loadStats();
-  }, [loadStats]);
-
-  /* ==================== 交互 ==================== */
-
-  const onSearch = () => {
-    setPage(1);
-    setApplied(filters);
+  /* ==================== 筛选 / 分页 ==================== */
+  const doSearch = () => {
+    filterRef.current = { ...filters };
+    pageRef.current = 1;
+    setDataPage(1);
+    setStatsKey((k) => k + 1);
+    void load();
   };
 
-  const onReset = () => {
+  const doReset = () => {
     setFilters({});
-    setPage(1);
-    setApplied({});
+    filterRef.current = {};
+    pageRef.current = 1;
+    setDataPage(1);
+    setStatsKey((k) => k + 1);
+    void load();
   };
 
-  /** 打开详情：先清空再拉，避免闪现上一条数据 */
+  const gotoPage = (p: number, ps?: number) => {
+    const sizeChanged = ps != null && ps !== pageSizeRef.current;
+    pageRef.current = Math.max(1, sizeChanged ? 1 : p);
+    if (ps != null) pageSizeRef.current = ps;
+    setDataPage(pageRef.current);
+    setDataPageSize(pageSizeRef.current);
+    void load();
+  };
+
+  /* ==================== 详情 / 编辑 ==================== */
   const openDetail = useCallback(async (id: number) => {
     setDetail(null);
     setDetailOpen(true);
@@ -270,7 +362,6 @@ export default function DrugTransferPage() {
     }
   }, []);
 
-  /** ★编辑：拉完整详情后复用新建抽屉（含明细回填） */
   const openEdit = useCallback(async (r: DrugTransferItem) => {
     try {
       const d = await getDrugTransferDetail(r.id);
@@ -281,19 +372,22 @@ export default function DrugTransferPage() {
     }
   }, []);
 
+  const openCreate = () => {
+    setEditing(null);
+    setCreateOpen(true);
+  };
+
   const closeCreate = () => {
     setCreateOpen(false);
     setEditing(null);
   };
 
-  /** 新建 / 编辑成功后的统一回调 */
   const handleSaved = useCallback(() => {
     setExpandedDetails({});
+    setStatsKey((k) => k + 1);
     void load();
-    void loadStats();
-  }, [load, loadStats]);
+  }, [load]);
 
-  /** 登记打印（坑#7：必须刷新列表 + 详情，否则打印标记不回显） */
   const handlePrint = useCallback(
     async (r: DrugTransferItem) => {
       try {
@@ -308,7 +402,6 @@ export default function DrugTransferPage() {
     [detail?.id, load, message, openDetail],
   );
 
-  /** 删除：物理删除、无回收站（坑#8） */
   const handleDelete = useCallback(
     async (r: DrugTransferItem) => {
       try {
@@ -323,14 +416,24 @@ export default function DrugTransferPage() {
           delete next[r.id];
           return next;
         });
+        setStatsKey((k) => k + 1);
         void load();
-        void loadStats();
       } catch {
         /* 拦截器已提示 */
       }
     },
-    [detail?.id, load, loadStats, message],
+    [detail?.id, load, message],
   );
+
+  const confirmDelete = (r: DrugTransferItem) => {
+    Modal.confirm({
+      title: `删除单据「${r.inoutNo}」？`,
+      content: '已生成追溯码的单据后端会拒绝删除；删除后不可恢复。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      onOk: () => handleDelete(r),
+    });
+  };
 
   const loadExpanded = useCallback(
     async (row: DrugTransferItem) => {
@@ -342,17 +445,48 @@ export default function DrugTransferPage() {
           [row.id]: result.details ?? [],
         }));
       } catch {
-        setExpandedDetails((current) => ({
-          ...current,
-          [row.id]: [],
-        }));
+        setExpandedDetails((current) => ({ ...current, [row.id]: [] }));
       }
     },
     [expandedDetails],
   );
 
-  /* ==================== 表格 ==================== */
+  /* ==================== 行事件 ==================== */
+  const toggleRow = (r: DrugTransferItem) => {
+    const key = r.id;
+    setSelectedKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+    setSelectedRows((prev) =>
+      prev.some((x) => x.id === key)
+        ? prev.filter((x) => x.id !== key)
+        : [...prev, r],
+    );
+  };
 
+  const onRow = (r: DrugTransferItem) => ({
+    onClick: (e: ReactMouseEvent<HTMLElement>) => {
+      const el = e.target as HTMLElement;
+      if (el.closest('.ant-table-selection-column')) return;
+      if (el.closest('.ant-table-expanded-row')) return;
+      toggleRow(r);
+    },
+    onDoubleClick: () => {
+      if (r.inoutStatus === 2) void openEdit(r);
+      else void openDetail(r.id);
+    },
+  });
+
+  const rowSelection = {
+    selectedRowKeys: selectedKeys,
+    columnWidth: 32,
+    onChange: (keys: readonly Key[], rows: readonly DrugTransferItem[]) => {
+      setSelectedKeys([...keys]);
+      setSelectedRows([...rows]);
+    },
+  };
+
+  /* ==================== 列定义 ==================== */
   const columns: ColumnsType<DrugTransferItem> = useMemo(
     () => [
       {
@@ -360,7 +494,6 @@ export default function DrugTransferPage() {
         dataIndex: 'inoutNo',
         fixed: 'left',
         width: 200,
-        // ★修复：箭头函数没有 arguments，必须用 render 的第二个参数 record
         render: (v: string, r: DrugTransferItem) => (
           <Typography.Link onClick={() => void openDetail(r.id)}>
             {v}
@@ -376,8 +509,14 @@ export default function DrugTransferPage() {
       {
         title: '类型',
         dataIndex: 'ioType',
-        width: 110,
-        render: (v?: string | null) => v ?? '-',
+        width: 130,
+        ellipsis: true,
+        render: (v?: string | null) => {
+          if (!v) return '-';
+          const code = String(v);
+          const name = mergedIoTypeLabels[code];
+          return name ? <span title={`${name} (${code})`}>{name}</span> : code;
+        },
       },
       {
         title: '入库药房',
@@ -401,6 +540,7 @@ export default function DrugTransferPage() {
         title: '操作时间',
         dataIndex: 'createTime',
         width: 160,
+        ellipsis: true,
         render: (v?: string | null) =>
           v ? dayjs(v).format('YYYY-MM-DD HH:mm:ss') : '-',
       },
@@ -424,68 +564,10 @@ export default function DrugTransferPage() {
         render: (v?: string | null) =>
           v || <span style={{ color: '#bfbfbf' }}>—</span>,
       },
-      {
-        title: '操作',
-        key: 'ops',
-        fixed: 'right',
-        width: 200,
-        render: (_, r) => {
-          const editable = r.inoutStatus === 2;
-          return (
-            <Space size={4}>
-              <Button
-                type="link"
-                size="small"
-                icon={<EyeOutlined />}
-                onClick={() => void openDetail(r.id)}
-              >
-                查看
-              </Button>
-              <Tooltip title={!editable ? '仅待验收单据允许编辑' : undefined}>
-                <Button
-                  type="link"
-                  size="small"
-                  icon={<EditOutlined />}
-                  disabled={!editable}
-                  onClick={() => void openEdit(r)}
-                >
-                  编辑
-                </Button>
-              </Tooltip>
-              <Button
-                type="link"
-                size="small"
-                icon={<PrinterOutlined />}
-                onClick={() => void handlePrint(r)}
-              >
-                打印
-              </Button>
-              <Popconfirm
-                title="确定删除该单据？"
-                description={'删除采用逻辑删除；已生成追溯码的单据禁止删除'}
-                okText="删除"
-                okButtonProps={{ danger: true }}
-                cancelText="取消"
-                onConfirm={() => void handleDelete(r)}
-              >
-                <Button
-                  type="link"
-                  size="small"
-                  danger
-                  icon={<DeleteOutlined />}
-                >
-                  删除
-                </Button>
-              </Popconfirm>
-            </Space>
-          );
-        },
-      },
     ],
-    [handleDelete, handlePrint, openDetail, openEdit],
+    [mergedIoTypeLabels, openDetail],
   );
 
-  /** 明细列（行展开 / 详情抽屉共用） */
   const detailColumns: ColumnsType<DrugTransferDetailItem> = useMemo(
     () => [
       { title: '序号', key: 'idx', width: 60, render: (_, __, i) => i + 1 },
@@ -515,172 +597,273 @@ export default function DrugTransferPage() {
   );
 
   /* ==================== 渲染 ==================== */
-
   return (
     <PageFill>
-      {/* ===== 统计卡 ===== */}
-      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
-        <Col span={6}>
-          <Card size="small" className={styles.statCard}>
-            <Typography.Text type="secondary">今日入库</Typography.Text>
-            <div className={styles.statValue}>{stats.todayIn ?? 0}</div>
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card size="small" className={styles.statCard}>
-            <Typography.Text type="secondary">本月单据</Typography.Text>
-            <div className={styles.statValue}>{stats.monthCount ?? 0}</div>
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card size="small" className={styles.statCard}>
-            <Typography.Text type="secondary">今日出库</Typography.Text>
-            <div className={styles.statValue}>{stats.todayOut ?? 0}</div>
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card size="small" className={styles.statCard}>
-            <Typography.Text type="secondary">待验收</Typography.Text>
-            <div className={styles.statValue}>{stats.pending ?? 0}</div>
-          </Card>
-        </Col>
-      </Row>
+      <StatsCards refreshKey={statsKey} deptCode={scopeDeptCode} />
 
-      {scopeFailed && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message="当前工作科室编码解析失败，已阻止加载全机构单据"
-        />
-      )}
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          background: '#fff',
+          borderRadius: 8,
+          padding: '12px 16px 8px',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
+        {/* 筛选区 */}
+        <div
+          style={{
+            display: 'flex',
+            gap: 8,
+            marginBottom: 8,
+            flexShrink: 0,
+            flexWrap: 'wrap',
+            alignItems: 'center',
+          }}
+        >
+          <Input
+            allowClear
+            style={{ width: 200 }}
+            placeholder="单据号"
+            value={filters.inoutNo}
+            onChange={(e) =>
+              setFilters((f) => ({ ...f, inoutNo: e.target.value }))
+            }
+            onPressEnter={doSearch}
+          />
+          <Select
+            allowClear
+            style={{ width: 110 }}
+            placeholder="方向"
+            options={DIRECTIONS}
+            value={filters.ioDirection}
+            onChange={(v) => setFilters((f) => ({ ...f, ioDirection: v }))}
+          />
+          <Select
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            style={{ width: 190 }}
+            placeholder="出入库类型"
+            options={ioTypeFilterOptions}
+            value={filters.ioType}
+            onChange={(v) => setFilters((f) => ({ ...f, ioType: v }))}
+          />
+          <Select
+            allowClear
+            style={{ width: 130 }}
+            placeholder="单据状态"
+            options={[
+              { value: 1, label: '暂存' },
+              { value: 2, label: '待验收' },
+              { value: 3, label: '已验收' },
+              { value: 4, label: '已打印' },
+              { value: 9, label: '已作废' },
+            ]}
+            value={filters.inoutStatus}
+            onChange={(v) => setFilters((f) => ({ ...f, inoutStatus: v }))}
+          />
+          <Select
+            allowClear
+            style={{ width: 130 }}
+            placeholder="打印状态"
+            options={[
+              { value: 1, label: '未打印' },
+              { value: 2, label: '已打印' },
+            ]}
+            value={filters.printStatus}
+            onChange={(v) => setFilters((f) => ({ ...f, printStatus: v }))}
+          />
+          <Button type="primary" onClick={doSearch}>
+            查询
+          </Button>
+          <Button onClick={doReset}>重置</Button>
+        </div>
 
-      {/* ===== 筛选条 ===== */}
-      <Flex gap={8} wrap align="center" style={{ marginBottom: 12 }}>
-        <Input
-          allowClear
-          placeholder="单据号"
-          style={{ width: 200 }}
-          value={filters.inoutNo}
-          onChange={(e) =>
-            setFilters((f) => ({ ...f, inoutNo: e.target.value }))
-          }
-          onPressEnter={onSearch}
-        />
-        <Select
-          allowClear
-          placeholder="方向"
-          style={{ width: 120 }}
-          options={DIRECTIONS}
-          value={filters.ioDirection}
-          onChange={(v) => setFilters((f) => ({ ...f, ioDirection: v }))}
-        />
-        <Input
-          allowClear
-          placeholder="类型编码"
-          style={{ width: 150 }}
-          value={filters.ioType}
-          onChange={(e) =>
-            setFilters((f) => ({ ...f, ioType: e.target.value }))
-          }
-        />
-        <Select
-          allowClear
-          placeholder="单据状态"
-          style={{ width: 130 }}
-          options={[
-            { value: 1, label: '暂存' },
-            { value: 2, label: '待验收' },
-            { value: 3, label: '已验收' },
-            { value: 4, label: '已打印' },
-            { value: 9, label: '已作废' },
-          ]}
-          value={filters.inoutStatus}
-          onChange={(v) => setFilters((f) => ({ ...f, inoutStatus: v }))}
-        />
-        <Select
-          allowClear
-          placeholder="打印状态"
-          style={{ width: 130 }}
-          options={[
-            { value: 1, label: '未打印' },
-            { value: 2, label: '已打印' },
-          ]}
-          value={filters.printStatus}
-          onChange={(v) => setFilters((f) => ({ ...f, printStatus: v }))}
-        />
-        <Button type="primary" onClick={onSearch}>
-          查询
-        </Button>
-        <Button onClick={onReset}>重置</Button>
-        <Button icon={<ReloadOutlined />} onClick={() => void load()} />
-        <Space style={{ marginLeft: 'auto' }}>
+        {scopeFailed && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 8, flexShrink: 0 }}
+            message="当前工作科室编码解析失败，已阻止加载全机构单据"
+          />
+        )}
+
+        {/* 工具条 */}
+        <div className="txn-toolbar">
+          <span className="txn-toolbar__title">出入库单据</span>
+          <span className="txn-toolbar__divider" />
+
           <Button
             type="primary"
-            icon={<FileAddOutlined />}
-            onClick={() => setCreateOpen(true)}
-          >
-            新建单据
-          </Button>
-        </Space>
-      </Flex>
+            icon={<PlusOutlined />}
+            title="新建单据"
+            onClick={openCreate}
+          />
+          <Button
+            type="text"
+            icon={<ReloadOutlined />}
+            title="刷新"
+            onClick={() => void load()}
+          />
+          <span className="txn-toolbar__divider" />
 
-      {/* ===== 主表（满屏定高 + 行展开明细） ===== */}
-      <FillTable
-        rowKey="id"
-        loading={loading}
-        dataSource={list}
-        columns={columns}
-        scroll={{ x: 1400 }}
-        pagination={false}
-        expandable={{
-          expandedRowKeys,
-          onExpandedRowsChange: (keys: readonly React.Key[]) => {
-            const next = keys as readonly React.Key[];
-            setExpandedRowKeys(next);
-            const added = next.find((key) => !expandedRowKeys.includes(key));
-            if (added != null) {
-              const row = list.find((item) => item.id === Number(added));
-              if (row) void loadExpanded(row);
-            }
-          },
-          expandedRowRender: (r: DrugTransferItem) => (
-            <Table
-              size="small"
-              rowKey={(it: DrugTransferDetailItem) => String(it.id)}
-              loading={expandedDetails[r.id] == null}
-              dataSource={expandedDetails[r.id] ?? []}
-              columns={detailColumns}
-              pagination={false}
-            />
-          ),
-        }}
-      />
+          <Button
+            type="text"
+            icon={<EyeOutlined />}
+            title="查看详情（选中 1 项，或点单据号）"
+            disabled={!selectedOne}
+            onClick={() => selectedOne && void openDetail(selectedOne.id)}
+          />
+          <Button
+            type="text"
+            icon={<EditOutlined />}
+            title="编辑（选中 1 项，或双击行）"
+            disabled={selectedOne?.inoutStatus !== 2}
+            onClick={() => selectedOne && void openEdit(selectedOne)}
+          />
+          <Button
+            type="text"
+            icon={<PrinterOutlined />}
+            title="登记打印（选中 1 项）"
+            disabled={!selectedOne}
+            onClick={() => selectedOne && void handlePrint(selectedOne)}
+          />
+          <Button
+            type="text"
+            danger
+            icon={<DeleteOutlined />}
+            title="删除选中"
+            disabled={!selectedOne}
+            onClick={() => selectedOne && confirmDelete(selectedOne)}
+          />
 
-      {/* ===== 分页 ===== */}
-      <TabPagination
-        current={page}
-        pageSize={size}
-        total={total}
-        showSizeChanger
-        onChange={(p: number, s: number) => {
-          setPage(p);
-          setSize(s);
-        }}
-      />
+          {selectedKeys.length > 0 && (
+            <span
+              style={{
+                marginLeft: 8,
+                fontSize: 12,
+                color: 'rgba(0,0,0,0.45)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              已选 {selectedKeys.length} 项
+              <a style={{ marginLeft: 6 }} onClick={clearSelection}>
+                清空
+              </a>
+            </span>
+          )}
+        </div>
 
-      {/* ===== 新建 / 编辑抽屉（复用同一组件） ===== */}
+        {/* 表格填充区 */}
+        <div
+          ref={tableFillRef}
+          className="txn-table-fill"
+          style={tableFillStyle}
+        >
+          <FillTable
+            rowKey="id"
+            loading={loading}
+            dataSource={list}
+            columns={columns}
+            rowSelection={rowSelection}
+            onRow={onRow}
+            tableAlertRender={false}
+            tableAlertOptionRender={false}
+            search={false}
+            options={false}
+            cardBordered={false}
+            tableLayout="fixed"
+            reservedHeight={TABLE_CHROME}
+            scroll={{ x: 1400 }}
+            pagination={false}
+            locale={{
+              emptyText: (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="暂无出入库单据"
+                >
+                  <Button
+                    type="primary"
+                    icon={<PlusOutlined />}
+                    onClick={openCreate}
+                  >
+                    新建单据
+                  </Button>
+                </Empty>
+              ),
+            }}
+            expandable={{
+              expandedRowKeys,
+              onExpandedRowsChange: (keys: readonly Key[]) => {
+                setExpandedRowKeys(keys);
+                const added = keys.find(
+                  (key) => !expandedRowKeys.includes(key),
+                );
+                if (added != null) {
+                  const row = list.find((item) => item.id === Number(added));
+                  if (row) void loadExpanded(row);
+                }
+              },
+              expandedRowRender: (r: DrugTransferItem) => (
+                <Table
+                  size="small"
+                  rowKey={(it: DrugTransferDetailItem) => String(it.id)}
+                  loading={expandedDetails[r.id] == null}
+                  dataSource={expandedDetails[r.id] ?? []}
+                  columns={detailColumns}
+                  pagination={false}
+                />
+              ),
+            }}
+          />
+        </div>
+
+        {/* 通栏分页条 */}
+        <div
+          style={{
+            flexShrink: 0,
+            marginTop: 8,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ color: 'rgba(0,0,0,0.45)' }}>共 {dataTotal} 条</span>
+          <Pagination
+            size="small"
+            current={dataPage}
+            pageSize={dataPageSize}
+            total={dataTotal}
+            showSizeChanger
+            showQuickJumper
+            pageSizeOptions={[10, 20, 50]}
+            onChange={gotoPage}
+          />
+        </div>
+      </div>
+
+      {/* 新建 / 编辑抽屉 */}
       <CreateDocDrawer
         open={createOpen}
         onClose={closeCreate}
         onCreated={handleSaved}
         onUpdated={handleSaved}
-        deptOptions={deptOptions}
+        deptOptions={transferDeptOptions.map(({ label, value }) => ({
+          label,
+          value,
+        }))}
+        transferDeptOptions={transferDeptOptions}
+        currentDept={currentDept}
+        currentUser={currentUser}
         searchDrugs={searchDrugs}
         initial={editing}
       />
 
-      {/* ===== 详情抽屉 ===== */}
+      {/* 详情抽屉 */}
       <Drawer
         width={960}
         open={detailOpen}
@@ -711,7 +894,7 @@ export default function DrugTransferPage() {
               </Button>
               <Popconfirm
                 title="确定删除该单据？"
-                description="逻辑删除；已生成追溯码时后端会拒绝"
+                description="已生成追溯码时后端会拒绝删除"
                 okText="删除"
                 okButtonProps={{ danger: true }}
                 onConfirm={() => void handleDelete(detail)}
@@ -726,7 +909,6 @@ export default function DrugTransferPage() {
       >
         {detail && (
           <>
-            {/* 头信息 */}
             <Descriptions size="small" column={3} bordered>
               <Descriptions.Item label="单据号">
                 {detail.inoutNo}
@@ -735,7 +917,9 @@ export default function DrugTransferPage() {
                 {renderDirection(detail.ioDirection)}
               </Descriptions.Item>
               <Descriptions.Item label="类型">
-                {detail.ioType ?? '-'}
+                {detail.ioType
+                  ? (mergedIoTypeLabels[String(detail.ioType)] ?? detail.ioType)
+                  : '-'}
               </Descriptions.Item>
               <Descriptions.Item label="单据状态">
                 {renderStatus(detail.inoutStatus)}
@@ -761,7 +945,6 @@ export default function DrugTransferPage() {
               </Descriptions.Item>
             </Descriptions>
 
-            {/* 流向卡 */}
             <Divider
               titlePlacement="start"
               orientationMargin={0}
@@ -771,7 +954,6 @@ export default function DrugTransferPage() {
             </Divider>
             {renderFlowCard(detail)}
 
-            {/* 明细 */}
             <Divider
               titlePlacement="start"
               orientationMargin={0}
@@ -788,7 +970,6 @@ export default function DrugTransferPage() {
               scroll={{ x: 900 }}
             />
 
-            {/* ===== 追溯码区（第二批）===== */}
             <Divider
               titlePlacement="start"
               orientationMargin={0}
@@ -801,7 +982,6 @@ export default function DrugTransferPage() {
               onRefresh={() => void openDetail(detail.id)}
             />
 
-            {/* ===== HIS 扩展单 ===== */}
             {detail.hisExt?.length ? (
               <>
                 <Divider
@@ -815,15 +995,14 @@ export default function DrugTransferPage() {
                   <Descriptions.Item label="HIS 单号">
                     {detail.hisInoutNo}
                   </Descriptions.Item>
-                  {/* ⚠️ operationType 是中文枚举「入库/出库」，直接渲染，不要当数字（坑#12） */}
-                  <Descriptions.Item label="扩展单">
+                  <Descriptions.Item label="扩展单号">
                     {detail.hisExt[0].orderNumber ?? '-'}
                   </Descriptions.Item>
                   <Descriptions.Item label="操作类型">
-                    {detail.hisExt[0].operationType ?? '-'}
+                    {renderExtendOperation(detail.hisExt[0].operationType)}
                   </Descriptions.Item>
                   <Descriptions.Item label="验收状态">
-                    {detail.hisExt[0].checkStatus ?? '-'}
+                    {renderCheckStatus(detail.hisExt[0].checkStatus)}
                   </Descriptions.Item>
                   <Descriptions.Item label="系统类型">
                     {detail.hisExt[0].systemType ?? '-'}

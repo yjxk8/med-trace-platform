@@ -1,21 +1,5 @@
 /**
  * 新建出入库单 —— 重设计版（对标参考稿「新建入库待办」弹窗）
- *
- * 旧版（ModalForm + ProFormList 竖排小输入框）的问题：明细没有表格语义、药品纯手敲无联想、
- * 方向/发收方是三个孤立下拉，填完看不到「货从哪到哪」。
- *
- * 新版交互（用户目标：方便实用、一目了然）：
- * 1. Drawer 920（与详情抽屉同构）：上半头部表单，下半「药品列表」表格行内编辑；
- * 2. 发货方 ⇄ 收货方（可一键交换）+ FlowCard 实时渲染「出→入」物理流向；
- * 3. 药品名称 AutoComplete 联想，选中自动带出 规格/单位/系数/零售价/批次/效期（均可改）；
- * 4. 行尾 ± 圆钮（+ 下方插行 / − 删本行，至少留一行），表尾「添加药品」兜底；
- * 5. 底部常驻操作条：左实时小计（种数/数量合计），右 取消/确认（提交 loading）。
- *
- * 边界与坑位（沿用模块纪律）：
- * - 坑#5：明细不传 inoutNo/miId（服务端强制填充）；
- * - §6.7-#7 金额计算规则未定 → 前端不算金额、不显示金额合计；
- * - §6.7-#8 药品选择器数据源未交付 → searchDrugs 缺省时退化为手输名称，接口到位在父页一行接入；
- * - ioType 字典 YN0.2.14 未交付 → 「单据类型」字段随 IO_TYPE_LABELS 填充自动出现/隐藏。
  */
 import {
   MinusCircleOutlined,
@@ -42,15 +26,17 @@ import {
 } from 'antd';
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDict } from '@/hooks/useDict';
+import type { TransferDeptOption } from '@/services/org/dept';
 import {
   createDrugTransfer,
   type DrugTransferDetail,
   updateDrugTransfer,
 } from '@/services/txn/drugTransfer';
-import { dash, FlowCard } from './shared';
+import { dash, FlowCard, IO_TYPE_DICT_CODE, IO_TYPE_LABELS } from './shared';
 
-/** 药品联想候选（与服务端字典字段对齐；§6.7-#8 交付后由接口返回） */
+/** 药品联想候选 */
 export interface DrugCandidate {
   drugCode: string;
   drugName: string;
@@ -63,7 +49,7 @@ export interface DrugCandidate {
   expiryDate?: string;
 }
 
-/** 明细草稿行（key 仅前端定位用，不参与提交） */
+/** 明细草稿行 */
 interface DraftItem {
   key: number;
   drugCode?: string;
@@ -74,23 +60,29 @@ interface DraftItem {
   quantity?: number | null;
   factor?: number;
   retailPrice?: number;
+  retailAmount?: number;
   batchNumber?: string;
   expiryDate?: string;
+}
+
+function calcRetailAmount(
+  quantity?: number | null,
+  retailPrice?: number | null,
+) {
+  return Number(((quantity ?? 0) * (retailPrice ?? 0)).toFixed(4));
 }
 
 interface CreateDocDrawerProps {
   open: boolean;
   onClose: () => void;
-  /** 创建成功回调（父级负责刷新列表与统计） */
   onCreated: () => void;
   onUpdated?: () => void;
-  /** 库房下拉：复用列表页已加载的 deptOptions（同源不重复请求） */
   deptOptions: { label: string; value: string }[];
-  /** 有值表示编辑已有单据 */
+  transferDeptOptions: TransferDeptOption[];
+  currentDept?: TransferDeptOption | null;
+  currentUser?: { name?: string | null; account?: string | null } | null;
   initial?: DrugTransferDetail | null;
-  /** 药品联想数据源：支持同步数组（本地过滤）或异步 Promise（服务端检索）；缺省 → 手输 */
   searchDrugs?: (keyword: string) => Promise<DrugCandidate[]> | DrugCandidate[];
-  /** 操作人默认值（当前登录人姓名） */
   operatorName?: string;
 }
 
@@ -100,6 +92,9 @@ export default function CreateDocDrawer({
   onCreated,
   onUpdated,
   deptOptions,
+  transferDeptOptions,
+  currentDept,
+  currentUser,
   initial,
   searchDrugs,
   operatorName,
@@ -107,39 +102,122 @@ export default function CreateDocDrawer({
   const { message } = App.useApp();
   const [form] = Form.useForm();
 
+  // ★出入库类型字典（YN0.2.14，走 useDict 公共缓存/Redis，失败降级 IO_TYPE_LABELS）
+  const { batchTranslate } = useDict();
+  const [ioTypeMap, setIoTypeMap] = useState<Record<string, string>>({});
+  useEffect(() => {
+    batchTranslate(IO_TYPE_DICT_CODE)
+      .then((res) => {
+        if (res && Object.keys(res).length > 0) {
+          setIoTypeMap(res);
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const seqRef = useRef(1);
   const nextKey = () => seqRef.current++;
   const [items, setItems] = useState<DraftItem[]>([]);
+  const [itemsDirty, setItemsDirty] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  /** 行内药品联想：每行独立候选/加载态；250ms 防抖 */
   const [optMap, setOptMap] = useState<
     Record<number, { loading: boolean; list: DrugCandidate[] }>
   >({});
   const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
     new Map(),
   );
+  const searchVersionRef = useRef<Map<number, number>>(new Map());
 
   const direction = Form.useWatch('ioDirection', form) as number | undefined;
+  const selectedIoType = Form.useWatch('ioType', form) as string | undefined;
+  const supplierName = Form.useWatch('supplierName', form) as
+    | string
+    | undefined;
   const inCode = Form.useWatch('inPharmacyCode', form) as string | undefined;
   const outCode = Form.useWatch('outPharmacyCode', form) as string | undefined;
+  const currentDeptType = Number(currentDept?.deptType);
+  const fixedShipper = currentDeptType === 51 || currentDeptType === 52;
+  const purchaseInbound =
+    selectedIoType === '1001' || selectedIoType === 'PURCHASE_IN';
+  const currentDeptOption = useMemo(
+    () =>
+      currentDept
+        ? {
+            label: `${currentDept.deptName}（${currentDept.deptCode}）`,
+            value: currentDept.deptCode,
+            deptCode: currentDept.deptCode,
+            deptId: currentDept.deptId,
+            deptName: currentDept.deptName,
+            deptType: currentDept.deptType,
+          }
+        : null,
+    [currentDept],
+  );
+  const allTransferDeptOptions = useMemo(() => {
+    if (
+      currentDeptOption &&
+      !transferDeptOptions.some((o) => o.value === currentDeptOption.value)
+    ) {
+      return [...transferDeptOptions, currentDeptOption];
+    }
+    return transferDeptOptions;
+  }, [currentDeptOption, transferDeptOptions]);
+  const receiverTypes = currentDeptType === 51 ? [51, 52] : [51, 52, 7];
+  const receiverOptions =
+    purchaseInbound && currentDeptOption
+      ? [currentDeptOption]
+      : allTransferDeptOptions.filter(
+          (o) =>
+            receiverTypes.includes(o.deptType) &&
+            o.value !== currentDept?.deptCode,
+        );
+  const shipperOptions = fixedShipper
+    ? allTransferDeptOptions.filter((o) => o.value === currentDept?.deptCode)
+    : allTransferDeptOptions;
+  const executionDeptOptions =
+    currentDept && !deptOptions.some((o) => o.value === currentDept.deptCode)
+      ? [
+          ...deptOptions,
+          {
+            label: `${currentDept.deptName}（${currentDept.deptCode}）`,
+            value: currentDept.deptCode,
+          },
+        ]
+      : deptOptions;
   const nameOf = (code?: string) =>
-    deptOptions.find((o) => o.value === code)?.label;
+    allTransferDeptOptions.find((o) => o.value === code)?.label;
 
-  // 打开即重置：新建不残留上次草稿（Drawer 不依赖 destroyOnClose，手动兜底）
+  const ioTypeOptions = useMemo(() => {
+    const merged = { ...IO_TYPE_LABELS, ...ioTypeMap };
+    const prefix = direction === 0 ? '2' : direction === 1 ? '1' : undefined;
+    return Object.entries(merged)
+      .filter(([code]) => (!prefix ? true : code.startsWith(prefix)))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([value, label]) => ({
+        value,
+        label: `${label} (${value})`,
+      }));
+  }, [direction, ioTypeMap]);
+
   useEffect(() => {
     if (!open) return;
     seqRef.current = 1;
     setOptMap({});
+    setItemsDirty(false);
+    searchVersionRef.current.clear();
     form.resetFields();
     if (initial) {
       form.setFieldsValue({
         ioDirection: initial.ioDirection ?? 1,
-        ioType: initial.ioType,
+        ioType: initial.ioType ? String(initial.ioType) : undefined,
         deptCode: initial.deptCode,
+        operatorNo: initial.operatorNo,
         operatorName: initial.operatorName,
         inPharmacyCode: initial.inPharmacyCode,
         outPharmacyCode: initial.outPharmacyCode,
+        supplierName: initial.supplierName,
       });
       setItems(
         (initial.details ?? []).map((item) => ({
@@ -151,6 +229,9 @@ export default function CreateDocDrawer({
           quantity: item.quantity,
           factor: item.factor ?? 1,
           retailPrice: item.retailPrice,
+          retailAmount:
+            item.retailAmount ??
+            calcRetailAmount(item.quantity, item.retailPrice),
           batchNumber: item.batchNumber,
           expiryDate: item.expiryDate,
         })),
@@ -159,7 +240,6 @@ export default function CreateDocDrawer({
       setItems([{ key: nextKey(), factor: 1 }]);
       form.setFieldsValue({
         ioDirection: 1,
-        ...(operatorName ? { operatorName } : {}),
       });
     }
     return () => {
@@ -167,30 +247,93 @@ export default function CreateDocDrawer({
         clearTimeout(t);
       });
       timersRef.current.clear();
+      searchVersionRef.current.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form, initial, open, operatorName]);
+  }, [form, initial, open]);
 
-  const patchRow = (key: number, patch: Partial<DraftItem>) =>
+  // 当前科室/登录人可能在抽屉打开后才加载完成，只更新锁定字段，不重置已录入明细。
+  useEffect(() => {
+    if (!open) return;
+    if (!initial) {
+      form.setFieldsValue({
+        deptCode: currentDept?.deptCode,
+        operatorNo: currentUser?.account ?? undefined,
+        operatorName:
+          currentUser?.name ??
+          currentUser?.account ??
+          operatorName ??
+          undefined,
+      });
+    }
+    if (purchaseInbound) {
+      form.setFieldsValue({
+        inPharmacyCode: currentDept?.deptCode,
+        outPharmacyCode: undefined,
+      });
+    } else if (fixedShipper) {
+      form.setFieldValue('outPharmacyCode', currentDept?.deptCode);
+    }
+    if (
+      !purchaseInbound &&
+      (currentDeptType === 51 || currentDeptType === 52)
+    ) {
+      const receiverCode = form.getFieldValue('inPharmacyCode') as
+        | string
+        | undefined;
+      const receiver = allTransferDeptOptions.find(
+        (option) => option.value === receiverCode,
+      );
+      const allowedTypes = currentDeptType === 51 ? [51, 52] : [51, 52, 7];
+      if (
+        receiverCode &&
+        (receiverCode === currentDept?.deptCode ||
+          !receiver ||
+          !allowedTypes.includes(receiver.deptType))
+      ) {
+        form.setFieldValue('inPharmacyCode', undefined);
+      }
+    }
+  }, [
+    allTransferDeptOptions,
+    currentDept?.deptCode,
+    currentDeptType,
+    currentUser?.account,
+    currentUser?.name,
+    fixedShipper,
+    form,
+    initial,
+    open,
+    operatorName,
+    purchaseInbound,
+  ]);
+
+  const patchRow = (key: number, patch: Partial<DraftItem>) => {
+    setItemsDirty(true);
     setItems((prev) =>
       prev.map((r) => (r.key === key ? { ...r, ...patch } : r)),
     );
+  };
 
-  const insertAfter = (index: number) =>
+  const insertAfter = (index: number) => {
+    setItemsDirty(true);
     setItems((prev) => {
       const next = [...prev];
-      next.splice(index + 1, 0, { key: nextKey() });
+      next.splice(index + 1, 0, { key: nextKey(), factor: 1 });
       return next;
     });
+  };
 
-  const removeRow = (key: number) =>
-    setItems((prev) =>
-      prev.length > 1 ? prev.filter((r) => r.key !== key) : prev,
-    );
+  const removeRow = (key: number) => {
+    setItemsDirty(true);
+    setItems((prev) => prev.filter((r) => r.key !== key));
+  };
 
   const handleDrugSearch = (key: number, kw: string) => {
     const t = timersRef.current.get(key);
     if (t) clearTimeout(t);
+    const version = (searchVersionRef.current.get(key) ?? 0) + 1;
+    searchVersionRef.current.set(key, version);
     if (!searchDrugs || !kw.trim()) {
       setOptMap((m) => ({ ...m, [key]: { loading: false, list: [] } }));
       return;
@@ -203,25 +346,31 @@ export default function CreateDocDrawer({
       key,
       setTimeout(() => {
         Promise.resolve(searchDrugs(kw.trim()))
-          .then((list) =>
+          .then((list) => {
+            if (searchVersionRef.current.get(key) !== version) return;
             setOptMap((m) => ({
               ...m,
               [key]: { loading: false, list: list ?? [] },
-            })),
-          )
-          .catch(() =>
-            setOptMap((m) => ({ ...m, [key]: { loading: false, list: [] } })),
-          );
+            }));
+          })
+          .catch(() => {
+            if (searchVersionRef.current.get(key) !== version) return;
+            setOptMap((m) => ({
+              ...m,
+              [key]: { loading: false, list: [] },
+            }));
+          });
       }, 250),
     );
   };
 
-  /** 选中候选：自动带出规格/单位/系数/零售价/批次/效期（均可手改） */
-  const handleDrugSelect = (key: number, o: DrugCandidate) =>
+  const handleDrugSelect = (key: number, o: DrugCandidate) => {
+    setItemsDirty(true);
     setItems((prev) =>
       prev.map((row) => {
         if (row.key !== key) return row;
         const factor = o.factor ?? 1;
+        const quantity = row.count == null ? row.quantity : row.count * factor;
         return {
           ...row,
           drugCode: o.drugCode,
@@ -229,16 +378,18 @@ export default function CreateDocDrawer({
           spec: o.spec,
           ioUnit: o.ioUnit,
           factor,
-          quantity: row.count == null ? row.quantity : row.count * factor,
+          quantity,
           retailPrice: o.retailPrice,
+          retailAmount: calcRetailAmount(quantity, o.retailPrice),
           ...(o.batchNumber ? { batchNumber: o.batchNumber } : {}),
           ...(o.expiryDate ? { expiryDate: o.expiryDate } : {}),
         };
       }),
     );
+  };
 
-  /** 调拨反向录入时一键对调发/收方 */
   const swapParties = () => {
+    if (fixedShipper) return;
     const { inPharmacyCode, outPharmacyCode } = form.getFieldsValue([
       'inPharmacyCode',
       'outPharmacyCode',
@@ -259,9 +410,9 @@ export default function CreateDocDrawer({
     try {
       head = await form.validateFields();
     } catch {
-      return; // 头部校验错误已在表单内标红
+      return;
     }
-    if (!filledRows.length) {
+    if (!filledRows.length && !initial) {
       message.warning('请至少填写一种药品');
       return;
     }
@@ -278,14 +429,14 @@ export default function CreateDocDrawer({
     }
     const ioType = String(head.ioType ?? '').trim();
     if (!ioType) {
-      message.warning('请填写出入库类型编码');
+      message.warning('请选择出入库类型');
       return;
     }
     if (
       (head.ioDirection === 1 && !ioType.startsWith('1')) ||
       (head.ioDirection === 0 && !ioType.startsWith('2'))
     ) {
-      message.warning('出入库类型编码与单据方向不一致');
+      message.warning('出入库类型与单据方向不一致');
       return;
     }
     const invalidIdentity = filledRows.find((r) => !r.drugCode);
@@ -305,23 +456,29 @@ export default function CreateDocDrawer({
 
     setSubmitting(true);
     try {
-      const payload = {
-        ...head,
-        operatorName: String(head.operatorName ?? '').trim() || undefined,
-        // 坑#5：明细不传 inoutNo/miId（服务端强制填充）；key 等前端辅助字段不透传
-        // 效期统一 yyyy-MM-dd 字符串提交（与列表筛选坑#4 同口径）
-        items: filledRows.map((r) => ({
+      const itemPayload = filledRows.map((r) => {
+        const quantity = r.quantity ?? (r.count as number) * (r.factor ?? 1);
+        return {
           drugCode: r.drugCode,
           drugName: (r.drugName ?? '').trim(),
           count: r.count as number,
           ioUnit: r.ioUnit,
-          quantity: r.quantity ?? (r.count as number) * (r.factor ?? 1),
+          quantity,
           factor: r.factor ?? 1,
+          retailPrice: r.retailPrice,
+          retailAmount: calcRetailAmount(quantity, r.retailPrice),
           batchNumber: r.batchNumber,
           expiryDate: r.expiryDate,
-          retailPrice: r.retailPrice,
-        })),
+        };
+      });
+      const payload: Record<string, unknown> = {
+        ...head,
+        ioType,
+        operatorName: String(head.operatorName ?? '').trim() || undefined,
       };
+      if (!initial || itemsDirty) {
+        payload.items = itemPayload;
+      }
       if (initial?.id) {
         await updateDrugTransfer({ ...payload, id: initial.id });
         message.success('修改成功');
@@ -333,7 +490,7 @@ export default function CreateDocDrawer({
       }
       onClose();
     } catch {
-      // 请求拦截器已统一提示。
+      // 请求拦截器已统一提示
     } finally {
       setSubmitting(false);
     }
@@ -374,8 +531,10 @@ export default function CreateDocDrawer({
         </div>
       }
     >
-      {/* ===== 头部表单 ===== */}
       <Form form={form} layout="vertical">
+        <Form.Item name="operatorNo" hidden>
+          <Input />
+        </Form.Item>
         <Row gutter={16}>
           <Col flex="1 1 0">
             <Form.Item
@@ -389,60 +548,93 @@ export default function CreateDocDrawer({
                   { label: '入库', value: 1 },
                   { label: '出库', value: 0 },
                 ]}
+                onChange={(val) => {
+                  const nextDir = Number(val);
+                  const curType = String(form.getFieldValue('ioType') ?? '');
+                  if (
+                    curType &&
+                    ((nextDir === 1 && !curType.startsWith('1')) ||
+                      (nextDir === 0 && !curType.startsWith('2')))
+                  ) {
+                    form.setFieldValue('ioType', undefined);
+                  }
+                }}
               />
             </Form.Item>
           </Col>
           <Col flex="1 1 0">
             <Form.Item
               name="ioType"
-              label="出入库类型编码"
-              rules={[{ required: true, message: '请填写出入库类型编码' }]}
+              label="出入库类型"
+              rules={[{ required: true, message: '请选择出入库类型' }]}
             >
-              <Input
-                placeholder={direction === 0 ? '例如 2006' : '例如 1001'}
+              <Select
+                showSearch
+                allowClear
+                placeholder={
+                  direction === 0 ? '请选择出库类型' : '请选择入库类型'
+                }
+                optionFilterProp="label"
+                options={ioTypeOptions}
               />
             </Form.Item>
           </Col>
           <Col flex="1 1 0">
             <Form.Item name="deptCode" label="执行科室">
               <Select
-                placeholder="可选"
-                allowClear
+                placeholder="当前登录科室"
                 showSearch
                 optionFilterProp="label"
-                options={deptOptions}
+                options={executionDeptOptions}
+                disabled
               />
             </Form.Item>
           </Col>
           <Col flex="1 1 0">
             <Form.Item name="operatorName" label="操作人">
-              <Input placeholder="经办人姓名" allowClear />
+              <Input placeholder="当前登录人" disabled />
             </Form.Item>
           </Col>
         </Row>
         <Row gutter={16}>
           <Col span={10}>
-            <Form.Item
-              name="outPharmacyCode"
-              label={
-                <span style={{ color: '#d46b08' }}>发货方（出库库房）</span>
-              }
-              rules={[{ required: true, message: '请选择发货方' }]}
-            >
-              <Select
-                placeholder="请选择发货库房"
-                showSearch
-                optionFilterProp="label"
-                options={deptOptions}
-              />
-            </Form.Item>
+            {purchaseInbound ? (
+              <Form.Item
+                name="supplierName"
+                label={<span style={{ color: '#d46b08' }}>供货商 / SPD</span>}
+                rules={[{ required: true, message: '请填写供货商或 SPD' }]}
+              >
+                <Input placeholder="手填供货商或 SPD 名称" allowClear />
+              </Form.Item>
+            ) : (
+              <Form.Item
+                name="outPharmacyCode"
+                label={
+                  <span style={{ color: '#d46b08' }}>
+                    {fixedShipper
+                      ? '发货方（当前登录科室）'
+                      : '发货方（出库库房）'}
+                  </span>
+                }
+                rules={[{ required: true, message: '请选择发货方' }]}
+              >
+                <Select
+                  placeholder={fixedShipper ? '当前登录科室' : '请选择发货库房'}
+                  showSearch
+                  optionFilterProp="label"
+                  options={shipperOptions}
+                  disabled={fixedShipper}
+                />
+              </Form.Item>
+            )}
           </Col>
-          {/* paddingTop 30 ≈ 竖排 label 行高+边距，让按钮与输入框齐平 */}
-          <Col span={4} style={{ textAlign: 'center', paddingTop: 30 }}>
-            <Tooltip title="交换发货方 / 收货方（调拨反向录入时一键对调）">
-              <Button icon={<SwapOutlined />} onClick={swapParties} />
-            </Tooltip>
-          </Col>
+          {!fixedShipper && !purchaseInbound && (
+            <Col span={4} style={{ textAlign: 'center', paddingTop: 30 }}>
+              <Tooltip title="交换发货方 / 收货方（调拨反向录入时一键对调）">
+                <Button icon={<SwapOutlined />} onClick={swapParties} />
+              </Tooltip>
+            </Col>
+          )}
           <Col span={10}>
             <Form.Item
               name="inPharmacyCode"
@@ -455,17 +647,19 @@ export default function CreateDocDrawer({
                 placeholder="请选择收货库房"
                 showSearch
                 optionFilterProp="label"
-                options={deptOptions}
+                options={receiverOptions}
+                disabled={purchaseInbound}
               />
             </Form.Item>
           </Col>
         </Row>
       </Form>
 
-      {/* 流向实时预览：左出（发货）→ 右入（收货），与详情抽屉同款组件 */}
-      <FlowCard outName={nameOf(outCode)} inName={nameOf(inCode)} />
+      <FlowCard
+        outName={purchaseInbound ? supplierName : nameOf(outCode)}
+        inName={nameOf(inCode)}
+      />
 
-      {/* ===== 药品列表（表格行内编辑，对标参考稿） ===== */}
       <div
         style={{
           display: 'flex',
@@ -493,9 +687,10 @@ export default function CreateDocDrawer({
       <Table<DraftItem>
         size="middle"
         rowKey="key"
+        tableLayout="fixed"
         pagination={false}
         dataSource={items}
-        scroll={{ x: 860 }}
+        scroll={{ x: 1340 }}
         footer={() => (
           <Button
             type="dashed"
@@ -516,14 +711,16 @@ export default function CreateDocDrawer({
           {
             title: '药品名称',
             dataIndex: 'drugName',
+            width: 280,
             render: (_: unknown, r: DraftItem) => (
               <AutoComplete
-                style={{ width: '100%' }}
+                style={{ width: 256, minWidth: 0 }}
                 value={r.drugName}
                 placeholder={
                   searchDrugs ? '名称/拼音检索，如 sftn' : '输入药品名称'
                 }
                 filterOption={false}
+                popupMatchSelectWidth={420}
                 notFoundContent={
                   searchDrugs
                     ? optMap[r.key]?.loading
@@ -569,7 +766,24 @@ export default function CreateDocDrawer({
                   const raw = (opt as { raw?: DrugCandidate }).raw;
                   if (raw) handleDrugSelect(r.key, raw);
                 }}
-                onChange={(v: string) => patchRow(r.key, { drugName: v })}
+                onChange={(v: string) => {
+                  if (r.drugCode && v !== r.drugName) {
+                    patchRow(r.key, {
+                      drugCode: undefined,
+                      drugName: v,
+                      spec: undefined,
+                      ioUnit: undefined,
+                      quantity: undefined,
+                      factor: 1,
+                      retailPrice: undefined,
+                      retailAmount: 0,
+                      batchNumber: undefined,
+                      expiryDate: undefined,
+                    });
+                    return;
+                  }
+                  patchRow(r.key, { drugName: v });
+                }}
               />
             ),
           },
@@ -601,6 +815,10 @@ export default function CreateDocDrawer({
                   patchRow(r.key, {
                     count: v,
                     quantity: v == null ? v : v * (r.factor ?? 1),
+                    retailAmount: calcRetailAmount(
+                      v == null ? v : v * (r.factor ?? 1),
+                      r.retailPrice,
+                    ),
                   })
                 }
               />
@@ -621,8 +839,46 @@ export default function CreateDocDrawer({
                   patchRow(r.key, {
                     factor: v ?? 1,
                     quantity: r.count == null ? r.quantity : r.count * (v ?? 1),
+                    retailAmount: calcRetailAmount(
+                      r.count == null ? r.quantity : r.count * (v ?? 1),
+                      r.retailPrice,
+                    ),
                   })
                 }
+              />
+            ),
+          },
+          {
+            title: '零售价',
+            dataIndex: 'retailPrice',
+            width: 100,
+            align: 'right',
+            render: (_: unknown, r: DraftItem) => (
+              <InputNumber
+                style={{ width: '100%' }}
+                min={0}
+                precision={4}
+                value={r.retailPrice}
+                onChange={(v) =>
+                  patchRow(r.key, {
+                    retailPrice: v ?? undefined,
+                    retailAmount: calcRetailAmount(r.quantity, v),
+                  })
+                }
+              />
+            ),
+          },
+          {
+            title: '零售金额',
+            dataIndex: 'retailAmount',
+            width: 110,
+            align: 'right',
+            render: (_: unknown, r: DraftItem) => (
+              <InputNumber
+                style={{ width: '100%' }}
+                precision={2}
+                value={r.retailAmount}
+                disabled
               />
             ),
           },
@@ -705,7 +961,6 @@ export default function CreateDocDrawer({
                     type="text"
                     size="small"
                     danger
-                    disabled={items.length <= 1}
                     icon={<MinusCircleOutlined style={{ fontSize: 18 }} />}
                     onClick={() => removeRow(r.key)}
                   />

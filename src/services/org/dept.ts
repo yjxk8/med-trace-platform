@@ -35,7 +35,7 @@ export type DeptTreeNode = {
   deptLevel: number;
   sortOrder?: number;
   deptStatus: number; // 1启用 2禁用
-  deptType?: string;
+  deptType?: number;
   children?: DeptTreeNode[];
 };
 
@@ -47,7 +47,7 @@ export type DeptSaveParams = {
   parentId?: number;
   sortOrder?: number;
   deptStatus?: number;
-  deptType?: string;
+  deptType?: number;
 };
 
 /** 部门树：GET /dept/tree?miId=12&deptStatus=1 */
@@ -92,7 +92,75 @@ export async function deleteDept(id: number): Promise<{ message: string }> {
 // ⚠️ 以下逻辑本轮未动，仅随文件保留；deptType 口径待后端确认后只改 PHARMACY_DEPT_TYPE
 
 /** 药房类型过滤值：待后端确认 deptType 取值后填入（如 'pharmacy'） */
-export const PHARMACY_DEPT_TYPE = '';
+export const PHARMACY_DEPT_TYPE: number | '' = '';
+
+export type TransferDeptOption = {
+  label: string;
+  value: string;
+  deptCode: string;
+  deptId: number;
+  deptName: string;
+  deptType: number;
+};
+
+const TRANSFER_DEPT_TYPES = new Set([7, 51, 52]);
+
+function buildTransferOptionsFromTree(tree: DeptTreeNode[]): TransferDeptOption[] {
+  const map = new Map<string, TransferDeptOption>();
+  const walk = (nodes: DeptTreeNode[]) => {
+    for (const node of nodes) {
+      const deptType = Number(node.deptType);
+      if (
+        Number(node.deptStatus) === 1 &&
+        node.deptCode &&
+        TRANSFER_DEPT_TYPES.has(deptType)
+      ) {
+        map.set(node.deptCode, {
+          label: `${node.deptName}（${node.deptCode}）`,
+          value: node.deptCode,
+          deptCode: node.deptCode,
+          deptId: Number(node.id),
+          deptName: node.deptName,
+          deptType,
+        });
+      }
+      walk(node.children ?? []);
+    }
+  };
+  walk(tree);
+  return [...map.values()];
+}
+
+/** 出入库发货/收货下拉：仅启用且 dept_type in (7,51,52) 的科室。 */
+export async function listTransferDeptOptions(): Promise<TransferDeptOption[]> {
+  let rows: { id: number; deptCode: string; deptName: string; deptType: number }[];
+  try {
+    rows = await bizRequest(
+      '/api/dept/transfer-options',
+      { method: 'GET' },
+    );
+  } catch {
+    // 后端滚动升级兼容：新接口尚未加载时退回已有部门树。
+    rows = [];
+    const tree = await getDeptTree({ miId: getMiIdRequired(), deptStatus: 1 });
+    return buildTransferOptionsFromTree(tree).sort((a, b) =>
+      a.label.localeCompare(b.label),
+    );
+  }
+  const map = new Map<string, TransferDeptOption>();
+  for (const row of rows ?? []) {
+    if (!row.deptCode || !TRANSFER_DEPT_TYPES.has(Number(row.deptType))) continue;
+    map.set(row.deptCode, {
+      label: `${row.deptName}（${row.deptCode}）`,
+      value: row.deptCode,
+      deptCode: row.deptCode,
+      deptId: Number(row.id),
+      deptName: row.deptName,
+      deptType: Number(row.deptType),
+    });
+  }
+  return [...map.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
 
 /** 部门树 → 药房下拉项：拍平 + 过滤无 deptCode 节点 + 按 deptCode 去重；纯函数 */
 export function buildPharmacyOptions(
@@ -101,7 +169,9 @@ export function buildPharmacyOptions(
   const map = new Map<string, string>();
   const walk = (nodes: DeptTreeNode[]) => {
     for (const n of nodes) {
-      const typeOk = !PHARMACY_DEPT_TYPE || n.deptType === PHARMACY_DEPT_TYPE;
+      const typeOk =
+        !PHARMACY_DEPT_TYPE ||
+        Number(n.deptType) === Number(PHARMACY_DEPT_TYPE);
       if (typeOk && n.deptCode) map.set(n.deptCode, n.deptName);
       walk(n.children ?? []);
     }
